@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { db } from "./firebase";
 import {
-  collection, collectionGroup, doc, addDoc, deleteDoc, updateDoc, setDoc, onSnapshot, query, orderBy, serverTimestamp, arrayUnion
+  collection, collectionGroup, doc, getDocs, addDoc, deleteDoc, updateDoc, setDoc, onSnapshot, query, orderBy, serverTimestamp, arrayUnion
 } from "firebase/firestore";
 
 const C = {
@@ -71,6 +71,167 @@ function hostFor(cfg, month) {
   return cfg?.overrides?.[month] || rotationHost(cfg, month);
 }
 
+// ── 리캡 ──────────────────────────────────────────────
+const RECAP_NAME = "리캡";
+const RECAP_ICON = "🎁";
+
+const TIME_SLOTS = [
+  { key:"dawn",    label:"새벽", from:0,  to:5  },
+  { key:"morning", label:"아침", from:6,  to:10 },
+  { key:"day",     label:"낮",   from:11, to:16 },
+  { key:"evening", label:"저녁", from:17, to:20 },
+  { key:"night",   label:"밤",   from:21, to:23 },
+];
+function slotOf(h) { return TIME_SLOTS.find(t=>h>=t.from && h<=t.to).key; }
+
+function createdMs(s) {
+  return s.createdAt?.toMillis?.() ?? (s.createdAt?.seconds != null ? s.createdAt.seconds*1000 : null);
+}
+function songTags(s) { return [...new Set((s.mood||[]).map(m=>(m||"").trim()).filter(Boolean))]; }
+
+// 공동 순위: 자기보다 많은 항목 수 + 1 이 limit 이하인 항목을 모두 포함
+function rankTop(items, limit = 3) {
+  const sorted = items.filter(x=>x.count>0).sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"ko"));
+  return sorted.map(x=>({...x, rank: 1 + sorted.filter(y=>y.count>x.count).length})).filter(x=>x.rank<=limit);
+}
+function groupBy(list, keyFn, labelFn) {
+  const map = new Map();
+  list.forEach(x => {
+    const k = keyFn(x); if (!k) return;
+    if (!map.has(k)) map.set(k, { key:k, label:labelFn(x), count:0, items:[] });
+    const e = map.get(k); e.count++; e.items.push(x);
+  });
+  return [...map.values()];
+}
+function cosine(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  a.forEach((v,k)=>{ na += v*v; if (b.has(k)) dot += v*b.get(k); });
+  b.forEach(v=>{ nb += v*v; });
+  return na && nb ? dot / Math.sqrt(na*nb) : 0;
+}
+
+function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, cmtCounts }) {
+  const year = currentMonth.slice(0,4);
+  const songs = allSongs.filter(s => range==="month" ? s.month===currentMonth
+    : range==="year" ? (s.month||"").startsWith(year) : true);
+
+  const themeNames = new Set(Object.values(monthThemes||{}).map(t=>(t||"").trim()));
+  const isThemeTag = t => /^\d{1,2}월의 테마$/.test(t) || themeNames.has(t);
+  const tagsOf = s => songTags(s).filter(t=>!isThemeTag(t));
+  const recKey = s => normName(s.recommender);
+  const recLabel = s => (s.recommender||"").trim();
+
+  // 가수 / DJ
+  const artists = rankTop(groupBy(songs, s=>normName(s.artist), s=>(s.artist||"").trim()));
+  const djs = rankTop(groupBy(songs, recKey, recLabel));
+
+  // 사람별 취향
+  const people = groupBy(songs, recKey, recLabel).map(p => {
+    const tagMap = new Map();
+    p.items.forEach(s => tagsOf(s).forEach(t => tagMap.set(t, (tagMap.get(t)||0)+1)));
+    const dist = [...tagMap].map(([label,count])=>({key:label,label,count}))
+      .sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"ko"));
+    const topTags = rankTop(dist);
+    const nicknames = topTags.filter(t=>t.rank===1).map(t=>`${t.label} 수집가`);
+    return { ...p, tagMap, dist, topTags, nicknames };
+  }).sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"ko"));
+  const tasteMain = people.filter(p=>p.count>=3);
+  const tasteRest = people.filter(p=>p.count<3);
+
+  let pairs = [];
+  const vecPeople = tasteMain.filter(p=>p.tagMap.size>0);
+  if (vecPeople.length >= 2) {
+    const all = [];
+    for (let i=0;i<vecPeople.length;i++) for (let j=i+1;j<vecPeople.length;j++)
+      all.push({ a:vecPeople[i], b:vecPeople[j], sim:cosine(vecPeople[i].tagMap, vecPeople[j].tagMap) });
+    const best = Math.max(...all.map(x=>x.sim));
+    if (best > 0) pairs = all.filter(x=>Math.abs(x.sim-best)<1e-9);
+  }
+
+  const tagOwners = new Map();
+  people.forEach(p => p.tagMap.forEach((_,t) => tagOwners.set(t, [...(tagOwners.get(t)||[]), p])));
+  const uniqueByPerson = new Map();
+  tagOwners.forEach((owners, t) => {
+    if (owners.length !== 1) return;
+    const p = owners[0];
+    uniqueByPerson.set(p.key, { person:p, tags:[...(uniqueByPerson.get(p.key)?.tags||[]), t] });
+  });
+  const uniqueTags = [...uniqueByPerson.values()]
+    .map(u=>({...u, tags:u.tags.sort((a,b)=>a.localeCompare(b,"ko"))}))
+    .sort((a,b)=>a.person.label.localeCompare(b.person.label,"ko"));
+
+  // 곡 단위 1위 (동점 모두)
+  const topSongs = valueFn => {
+    const vals = songs.map(s=>({ song:s, value:valueFn(s) }));
+    const best = Math.max(0, ...vals.map(v=>v.value));
+    return best > 0 ? vals.filter(v=>v.value===best) : [];
+  };
+  const mostTagged = topSongs(s=>tagsOf(s).length);
+  const mostReacted = topSongs(s=>emojiSums[s.id]||0);
+  const mostCommented = topSongs(s=>cmtCounts[s.id]||0);
+
+  const popularTags = rankTop(groupBy(songs.flatMap(s=>tagsOf(s).map(t=>({t}))), x=>x.t, x=>x.t));
+
+  const dupes = groupBy(songs, s=>`${normName(s.title)}|${normName(s.artist)}`, s=>s.title)
+    .filter(g=>g.count>=2)
+    .map(g=>({ ...g, song:g.items[0],
+      recommenders:[...new Map(g.items.map(s=>[recKey(s), recLabel(s)])).values()] }))
+    .sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"ko"));
+
+  // 월별 추가 곡 수 (올해: 1월~이번 달, 전체: 첫 달~이번 달)
+  let monthly = [];
+  if (range !== "month") {
+    const counts = {};
+    songs.forEach(s => { if (s.month) counts[s.month] = (counts[s.month]||0)+1; });
+    const keys = Object.keys(counts).sort();
+    if (keys.length) {
+      let m = range==="year" ? `${year}-01` : keys[0];
+      const last = keys[keys.length-1] > currentMonth ? keys[keys.length-1] : currentMonth;
+      while (m <= last) { monthly.push({ month:m, count:counts[m]||0 }); m = shiftMonth(m,1); }
+    }
+  }
+
+  // 추가 시각: 노션에서 가져온 time 우선, 아니면 앱에서 추가한 createdAt.
+  // 예전 CSV 가져오기는 createdAt이 가져온 시각이라, 몇 초 안에 몰려 저장된 곡은 제외
+  const stamps = allSongs.map(createdMs).filter(v=>v!=null).sort((a,b)=>a-b);
+  const isBatch = ms => {
+    let lo=0, hi=stamps.length-1;
+    while (lo<hi) { const mid=(lo+hi)>>1; if (stamps[mid]<ms-3000) lo=mid+1; else hi=mid; }
+    let n=0; for (let i=lo;i<stamps.length && stamps[i]<=ms+3000;i++) n++;
+    return n >= 2;
+  };
+  const timed = [];
+  songs.forEach(s => {
+    let h, m;
+    if (typeof s.time==="string" && /^\d{2}:\d{2}$/.test(s.time)) { [h,m] = s.time.split(":").map(Number); }
+    else if (!s.imported) {
+      const ms = createdMs(s);
+      if (ms==null || isBatch(ms)) return;
+      const d = new Date(ms); h = d.getHours(); m = d.getMinutes();
+    } else return;
+    timed.push({ song:s, h, m, slot:slotOf(h) });
+  });
+  const slotCounts = TIME_SLOTS.map(t=>({ ...t, count:timed.filter(x=>x.slot===t.key).length }));
+  const bestSlot = Math.max(...slotCounts.map(x=>x.count));
+  const byPersonIn = slots => {
+    const list = groupBy(timed.filter(x=>slots.includes(x.slot)), x=>recKey(x.song), x=>recLabel(x.song));
+    const best = Math.max(0, ...list.map(x=>x.count));
+    return best > 0 ? list.filter(x=>x.count===best).sort((a,b)=>a.label.localeCompare(b.label,"ko")) : [];
+  };
+  const owls = byPersonIn(["night","dawn"]);
+  const earlyBirds = byPersonIn(["morning"]);
+  const lateList = timed.filter(x=>x.h<=5);
+  const lateMax = Math.max(-1, ...lateList.map(x=>x.h*60+x.m));
+  const latest = lateList.filter(x=>x.h*60+x.m===lateMax);
+
+  return {
+    total: songs.length, artists, djs, tasteMain, tasteRest, pairs, uniqueTags,
+    mostTagged, mostReacted, mostCommented, popularTags, dupes, monthly,
+    timedCount: timed.length, slotCounts, bestSlot, owls, earlyBirds, latest,
+    tagsOf,
+  };
+}
+
 export default function PlaylistApp() {
   const [songs, setSongs] = useState([]);
   const [monthThemes, setMonthThemes] = useState({});
@@ -129,6 +290,10 @@ export default function PlaylistApp() {
   const [hostCfg, setHostCfg] = useState({});
   const [hostDraft, setHostDraft] = useState({order:[],baseMonth:"",baseHost:""});
   const [newHostName, setNewHostName] = useState("");
+
+  // 리캡 화면 (홈 위에 덮어서 보여주므로 홈의 스크롤/펼침/재생 상태는 그대로 유지)
+  const [view, setView] = useState("home");
+  const pendingSongScrollRef = useRef(null);
 
   const currentMonth = localDateStr().slice(0,7);
   const activeMonth = selectedMonth || currentMonth;
@@ -254,6 +419,45 @@ export default function PlaylistApp() {
     });
     return () => { unsubSongs(); unsubThemes(); unsubMoods(); unsubHosts(); unsubComments(); };
   }, []);
+
+  // 뒤로가기로 리캡 → 홈
+  useEffect(() => {
+    if (window.history.state?.view === "recap") window.history.replaceState(null, "");
+    const onPop = (e) => setView(e.state?.view === "recap" ? "recap" : "home");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    if (view !== "recap") return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = prev; };
+  }, [view]);
+
+  useEffect(() => {
+    if (view !== "home" || !pendingSongScrollRef.current) return;
+    const id = pendingSongScrollRef.current;
+    pendingSongScrollRef.current = null;
+    requestAnimationFrame(() => {
+      document.getElementById(`song-${id}`)?.scrollIntoView({ behavior:"smooth", block:"start" });
+    });
+  }, [view, expandedId, selectedMonth]);
+
+  function openRecap() {
+    window.history.pushState({ view:"recap" }, "");
+    setView("recap");
+  }
+  function closeRecap() {
+    if (window.history.state?.view === "recap") window.history.back();
+    else setView("home");
+  }
+  function goToSongFromRecap(song) {
+    setSelectedMonth(song.month === currentMonth ? null : song.month);
+    setExpandedId(song.id);
+    pendingSongScrollRef.current = song.id;
+    closeRecap();
+  }
 
   useEffect(()=>{ setPreviewId(form.youtubeUrl?extractYoutubeId(form.youtubeUrl):null); },[form.youtubeUrl]);
 
@@ -421,6 +625,19 @@ export default function PlaylistApp() {
     if (iso) return iso[0];
     return localDateStr();
   }
+  // 날짜 뒤의 시간 ("오후 10:26", "10:26 PM", "22:26") → "HH:MM" (24시간제), 없으면 null
+  function parseNotionTime(raw) {
+    let h, m;
+    const ko = raw.match(/(오전|오후)\s*(\d{1,2}):(\d{2})/);
+    const en = raw.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+    const plain = raw.match(/(\d{1,2}):(\d{2})/);
+    if (ko) { h = (+ko[2]) % 12 + (ko[1]==="오후" ? 12 : 0); m = +ko[3]; }
+    else if (en) { h = (+en[1]) % 12 + (en[3].toUpperCase()==="PM" ? 12 : 0); m = +en[2]; }
+    else if (plain) { h = +plain[1]; m = +plain[2]; }
+    else return null;
+    if (h > 23 || m > 59) return null;
+    return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`;
+  }
   async function handleImportCSV() {
     console.log("버튼 클릭됨");
     console.log("1. csvText:", csvText.slice(0,100));
@@ -451,6 +668,7 @@ export default function PlaylistApp() {
       if (DUMMY_KEYWORDS.some(k => title.includes(k))) continue;
       const rawDate = dateIdx >= 0 ? cols[dateIdx] || "" : "";
       const date    = parseNotionDate(rawDate);
+      const time    = parseNotionTime(rawDate);
       const month   = date.slice(0, 7);
       const moodRaw = moodIdx >= 0 ? cols[moodIdx] || "" : "";
       const mood    = moodRaw ? moodRaw.split(/[,|]/).map(m=>m.trim()).filter(Boolean) : [];
@@ -466,6 +684,8 @@ export default function PlaylistApp() {
         recommender: recIdx     >= 0 ? cols[recIdx]     || "" : "",
         comment:     commentIdx >= 0 ? cols[commentIdx] || "" : "",
         date, month,
+        ...(time ? {time} : {}),
+        imported: true, // createdAt은 가져온 시각이라 추가 시각 통계에서 제외
       });
     }
     console.log("5. imported:", imported.length, "곡 / 첫 번째:", imported[0]);
@@ -752,8 +972,21 @@ export default function PlaylistApp() {
           ))}
         </div>
 
-        {/* 아카이브 드롭다운 + 검색 */}
+        {/* 돌아보기: 리캡 + 아카이브 드롭다운 + 검색 */}
         <section style={s.archive}>
+          <div style={s.groupLabel}>돌아보기</div>
+          <button style={s.recapCard} onClick={openRecap}>
+            <span style={{fontSize:40,lineHeight:1,flexShrink:0}}>{RECAP_ICON}</span>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:17,fontWeight:900,color:C.text}}>{RECAP_NAME}</div>
+              <div style={{fontSize:13,color:C.sub,marginTop:3}}>우리가 모은 노래로 보는 통계</div>
+              {currentMonth.endsWith("-12")&&(
+                <div style={{fontSize:11.5,color:C.accent,fontWeight:800,marginTop:6}}>올해 {RECAP_NAME}이 열렸어요</div>
+              )}
+            </div>
+            <span style={{fontSize:18,color:C.accent,flexShrink:0}}>›</span>
+          </button>
+
           {months.filter(m=>m!==currentMonth).length>0&&(
             <>
               <div style={{display:"flex",alignItems:"center",gap:10}}>
@@ -1170,6 +1403,11 @@ export default function PlaylistApp() {
         </Modal>
       )}
 
+      {view==="recap"&&(
+        <RecapView songs={songs} monthThemes={monthThemes} moods={moods} currentMonth={currentMonth}
+          onBack={closeRecap} onSongClick={goToSongFromRecap}/>
+      )}
+
       {notif&&<div style={s.toast}>{notif}</div>}
     </div>
   );
@@ -1206,7 +1444,7 @@ function SongRow({song,index,moods,expanded,playing,commentCount,onToggle,onPlay
   const thumbUrl=hasThumb?`https://img.youtube.com/vi/${song.youtubeId}/mqdefault.jpg`:null;
   const ytLink=`https://www.youtube.com/watch?v=${song.youtubeId}`;
   return (
-    <div style={s.row}>
+    <div id={`song-${song.id}`} style={s.row}>
       <div style={s.rowMain} onClick={onToggle}>
         <span style={s.rowNum}>{String(index).padStart(2,"0")}</span>
         <div style={s.rowThumb}>
@@ -1419,6 +1657,320 @@ function ReactionSection({ songId }) {
   );
 }
 
+const RECAP_RANGES = [["month","이번 달"],["year","올해"],["all","전체"]];
+
+function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClick }) {
+  // 연 시점의 곡 목록으로 계산하고, 반응/댓글은 연 시점에 한 번만 불러옴
+  const [snapshotSongs] = useState(songs);
+  const [range, setRange] = useState("month");
+  const [extra, setExtra] = useState(null);
+  const [openPerson, setOpenPerson] = useState(null);
+
+  useEffect(() => {
+    let alive = true;
+    Promise.all([getDocs(collection(db,"reactions")), getDocs(collectionGroup(db,"comments"))])
+      .then(([reactSnap, cmtSnap]) => {
+        const emojiSums = {}, cmtCounts = {};
+        reactSnap.docs.forEach(d => {
+          emojiSums[d.id] = Object.values(d.data().emojis||{}).reduce((a,b)=>a+(Number(b)||0),0);
+        });
+        cmtSnap.docs.forEach(d => {
+          const songId = d.ref.parent.parent.id;
+          cmtCounts[songId] = (cmtCounts[songId]||0) + 1 + (d.data().replies?.length||0);
+        });
+        if (alive) setExtra({ emojiSums, cmtCounts });
+      })
+      .catch(err => { console.error("리캡 반응/댓글 불러오기 실패:", err); if (alive) setExtra({ emojiSums:{}, cmtCounts:{} }); });
+    return () => { alive = false; };
+  }, []);
+
+  const r = useMemo(() => computeRecap({
+    allSongs: snapshotSongs, range, currentMonth, monthThemes,
+    emojiSums: extra?.emojiSums||{}, cmtCounts: extra?.cmtCounts||{},
+  }), [snapshotSongs, range, currentMonth, monthThemes, extra]);
+
+  const songLink = song => (
+    <button style={rs.songLink} onClick={()=>onSongClick(song)}>
+      {song.title} <span style={{color:C.sub,fontWeight:500}}>{song.artist}</span>
+    </button>
+  );
+  const showTime = r.timedCount >= 3;
+  const timeNote = <div style={rs.note}>시간 기록이 있는 {r.timedCount}곡 기준</div>;
+  const fmtTime = (h,m) => `${h}:${String(m).padStart(2,"0")}`;
+  const maxMonthly = Math.max(1, ...r.monthly.map(x=>x.count));
+  const maxSlot = Math.max(1, r.bestSlot);
+
+  const cards = [];
+  if (r.artists.length) cards.push(
+    <RecapCard key="artist" icon="🎤" title="가장 많이 추가된 가수">
+      <RankList items={r.artists} unit="곡"/>
+    </RecapCard>);
+  if (r.djs.length) cards.push(
+    <RecapCard key="dj" icon="🎧" title="이달의 DJ" sub="가장 많이 추천한 사람">
+      <RankList items={r.djs} unit="곡"/>
+    </RecapCard>);
+  if (r.tasteMain.length || r.uniqueTags.length) cards.push(
+    <RecapCard key="taste" icon="🎨" title="사람별 취향">
+      {r.tasteMain.map((p,i)=>{
+        const open = openPerson===p.key;
+        return (
+          <div key={p.key} style={{...rs.personRow,...(i===0?{borderTop:"none",paddingTop:0}:{})}}>
+            <button style={rs.personHead} onClick={()=>setOpenPerson(open?null:p.key)}>
+              <span style={{fontWeight:800,fontSize:15,color:C.text}}>{p.label}</span>
+              <span style={{fontSize:12,color:C.sub}}>{p.count}곡</span>
+              <span style={{flex:1}}/>
+              <span style={{fontSize:10,color:C.border}}>{open?"▲":"▼"}</span>
+            </button>
+            {p.nicknames.length>0&&(
+              <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:6}}>
+                {p.nicknames.map(n=><span key={n} style={rs.nickname}>{n}</span>)}
+              </div>
+            )}
+            <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:8}}>
+              {p.topTags.length===0
+                ? <span style={rs.note}>아직 태그가 없어요</span>
+                : p.topTags.map(t=>(
+                  <span key={t.key} style={tagStyle(t.label,moods)}>{t.label} <span style={{fontWeight:500,opacity:0.75}}>{t.count}</span></span>
+                ))}
+            </div>
+            {open&&p.dist.length>0&&(
+              <div style={{marginTop:10,display:"flex",flexDirection:"column",gap:5}}>
+                {p.dist.map(t=>(
+                  <BarRow key={t.key} label={t.label} count={t.count} max={p.dist[0].count}
+                    color={tagColor(t.label,moods)}/>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {r.tasteRest.length>0&&(
+        <div style={{...rs.note,marginTop:r.tasteMain.length?12:0}}>
+          {r.tasteRest.map(p=>p.label).join(", ")} 님은 곡이 더 쌓이면 보여요
+        </div>
+      )}
+      {r.pairs.length>0&&(
+        <div style={rs.subBlock}>
+          <div style={rs.subTitle}>💞 취향 짝꿍</div>
+          {r.pairs.map(x=>(
+            <div key={x.a.key+"|"+x.b.key} style={{fontSize:14,fontWeight:700,color:C.accent,marginTop:4}}>
+              {x.a.label} <span style={{color:C.sub,fontWeight:500}}>&</span> {x.b.label}
+              <span style={{fontSize:12,color:C.sub,fontWeight:500,marginLeft:8}}>닮은 정도 {Math.round(x.sim*100)}%</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {r.uniqueTags.length>0&&(
+        <div style={rs.subBlock}>
+          <div style={rs.subTitle}>✨ 나만의 태그</div>
+          {r.uniqueTags.map(u=>(
+            <div key={u.person.key} style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:6,marginTop:6}}>
+              <span style={{fontSize:13,fontWeight:700,color:C.text,marginRight:2}}>{u.person.label}</span>
+              {u.tags.map(t=><span key={t} style={tagStyle(t,moods)}>{t}</span>)}
+            </div>
+          ))}
+        </div>
+      )}
+    </RecapCard>);
+  if (r.mostTagged.length) cards.push(
+    <RecapCard key="tagged" icon="🏷️" title="태그를 가장 많이 얻은 곡">
+      {r.mostTagged.map(({song,value},i)=>(
+        <div key={song.id} style={{marginTop:i?12:0}}>
+          {songLink(song)}
+          <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:6,alignItems:"center"}}>
+            <span style={{fontSize:13,fontWeight:800,color:C.accent,marginRight:2}}>태그 {value}개</span>
+            {r.tagsOf(song).map(t=><span key={t} style={tagStyle(t,moods)}>{t}</span>)}
+          </div>
+        </div>
+      ))}
+    </RecapCard>);
+  if (r.popularTags.length) cards.push(
+    <RecapCard key="popular" icon="🔥" title="인기 태그">
+      <RankList items={r.popularTags} unit="곡"/>
+    </RecapCard>);
+  if (extra && r.mostReacted.length) cards.push(
+    <RecapCard key="react" icon="😍" title="반응을 가장 많이 받은 곡">
+      {r.mostReacted.map(({song,value})=>(
+        <SongValue key={song.id} link={songLink(song)} value={`반응 ${value}개`}/>
+      ))}
+    </RecapCard>);
+  if (extra && r.mostCommented.length) cards.push(
+    <RecapCard key="cmt" icon="💬" title="댓글이 가장 많이 달린 곡" sub="답글 포함">
+      {r.mostCommented.map(({song,value})=>(
+        <SongValue key={song.id} link={songLink(song)} value={`댓글 ${value}개`}/>
+      ))}
+    </RecapCard>);
+  if (r.dupes.length) cards.push(
+    <RecapCard key="dupe" icon="🙈" title="두 번 이상 추천된 곡">
+      {r.dupes.map((g,i)=>(
+        <div key={g.key} style={{marginTop:i?10:0}}>
+          {songLink(g.song)}
+          <div style={{fontSize:12,color:C.sub,marginTop:3}}>
+            {g.count}번 추천 <span style={{color:C.accent,fontWeight:700,marginLeft:4}}>{g.recommenders.join(", ")}</span>
+          </div>
+        </div>
+      ))}
+    </RecapCard>);
+  if (r.monthly.length) cards.push(
+    <RecapCard key="monthly" icon="📊" title="월별 추가 곡 수">
+      <div style={{display:"flex",flexDirection:"column",gap:5}}>
+        {r.monthly.map(x=>(
+          <BarRow key={x.month} label={getMonthShort(x.month)} count={x.count} max={maxMonthly}
+            top={x.count===maxMonthly} unit="곡"/>
+        ))}
+      </div>
+    </RecapCard>);
+  if (showTime) {
+    cards.push(
+      <RecapCard key="slot" icon="🌙" title="가장 많이 추가한 시간대" note={timeNote}>
+        <div style={{fontSize:16,fontWeight:900,color:C.accent,marginBottom:10}}>
+          {r.slotCounts.filter(x=>x.count===r.bestSlot).map(x=>x.label).join(", ")}
+        </div>
+        <div style={{display:"flex",flexDirection:"column",gap:5}}>
+          {r.slotCounts.map(x=>(
+            <BarRow key={x.key} label={x.label} count={x.count} max={maxSlot}
+              top={x.count===r.bestSlot} unit="곡"/>
+          ))}
+        </div>
+      </RecapCard>);
+    if (r.owls.length) cards.push(
+      <RecapCard key="owl" icon="🦉" title="올빼미" sub="밤과 새벽에 가장 많이 추가한 사람" note={timeNote}>
+        <WinnerList items={r.owls} unit="곡"/>
+      </RecapCard>);
+    if (r.earlyBirds.length) cards.push(
+      <RecapCard key="early" icon="🌅" title="아침형" sub="아침에 가장 많이 추가한 사람" note={timeNote}>
+        <WinnerList items={r.earlyBirds} unit="곡"/>
+      </RecapCard>);
+    if (r.latest.length) cards.push(
+      <RecapCard key="late" icon="🕒" title="가장 늦은 시각에 추가된 곡" sub="자정부터 새벽 5시 사이" note={timeNote}>
+        {r.latest.map(x=>(
+          <SongValue key={x.song.id} link={songLink(x.song)} value={`새벽 ${fmtTime(x.h,x.m)}`}/>
+        ))}
+      </RecapCard>);
+  }
+
+  return (
+    <div style={rs.screen}>
+      <div style={rs.sticky}>
+        <div style={rs.header}>
+          <button style={rs.backBtn} onClick={onBack}>← 홈</button>
+          <div style={rs.headerTitle}>{RECAP_ICON} {RECAP_NAME}</div>
+          <span style={{width:56}}/>
+        </div>
+        <div style={rs.tabs}>
+          {RECAP_RANGES.map(([k,label])=>(
+            <button key={k} style={{...rs.tab,...(range===k?rs.tabActive:{})}}
+              onClick={()=>{setRange(k);setOpenPerson(null);}}>{label}</button>
+          ))}
+        </div>
+      </div>
+      <div style={rs.body}>
+        <div style={{fontSize:12,color:C.sub,margin:"2px 2px 0"}}>
+          {range==="month"?getMonthLabel(currentMonth):range==="year"?`${currentMonth.slice(0,4)}년`:"지금까지"} 모은 노래 {r.total}곡
+        </div>
+        {cards.length===0 ? (
+          <div style={s.empty}><div style={{fontSize:40}}>{RECAP_ICON}</div><div style={{marginTop:10}}>아직 보여줄 기록이 없어요</div></div>
+        ) : cards}
+        {!extra&&<div style={{...rs.note,textAlign:"center"}}>반응과 댓글을 불러오는 중…</div>}
+      </div>
+    </div>
+  );
+}
+
+function RecapCard({ icon, title, sub, note, children }) {
+  return (
+    <div style={rs.card}>
+      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:14}}>
+        <span style={{fontSize:34,lineHeight:1}}>{icon}</span>
+        <div style={{minWidth:0}}>
+          <div style={{fontSize:16,fontWeight:900,color:C.text}}>{title}</div>
+          {sub&&<div style={{fontSize:12,color:C.sub,marginTop:2}}>{sub}</div>}
+        </div>
+      </div>
+      {children}
+      {note&&<div style={{marginTop:12}}>{note}</div>}
+    </div>
+  );
+}
+
+function RankList({ items, unit }) {
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:8}}>
+      {items.map(x=>{
+        const top = x.rank===1;
+        return (
+          <div key={x.key} style={{display:"flex",alignItems:"center",gap:10,minWidth:0}}>
+            <span style={{...rs.rankBadge,...(top?rs.rankBadgeTop:{})}}>{x.rank}</span>
+            <span style={{flex:1,minWidth:0,fontSize:top?16:14,fontWeight:top?800:600,color:top?C.accent:C.text,
+              overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.label}</span>
+            <span style={{fontSize:13,fontWeight:700,color:top?C.accent:C.sub,flexShrink:0}}>{x.count}{unit}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function WinnerList({ items, unit }) {
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:6}}>
+      {items.map(x=>(
+        <div key={x.key} style={{display:"flex",alignItems:"baseline",gap:10}}>
+          <span style={{fontSize:18,fontWeight:900,color:C.accent}}>{x.label}</span>
+          <span style={{fontSize:13,color:C.sub,fontWeight:600}}>{x.count}{unit}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SongValue({ link, value }) {
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:10,marginTop:6}}>
+      <div style={{flex:1,minWidth:0}}>{link}</div>
+      <span style={{fontSize:13,fontWeight:800,color:C.accent,flexShrink:0}}>{value}</span>
+    </div>
+  );
+}
+
+function BarRow({ label, count, max, top, color, unit = "" }) {
+  const c = color || (top ? C.accent : C.border);
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:8}}>
+      <span style={{width:52,flexShrink:0,fontSize:12,fontWeight:top?800:600,color:top?C.accent:C.sub,
+        overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{label}</span>
+      <div style={{flex:1,height:10,background:C.bg2,borderRadius:5,overflow:"hidden"}}>
+        <div style={{width:`${max?count/max*100:0}%`,height:"100%",background:c,borderRadius:5}}/>
+      </div>
+      <span style={{width:36,flexShrink:0,textAlign:"right",fontSize:12,fontWeight:700,color:top?C.accent:C.sub}}>{count}{unit}</span>
+    </div>
+  );
+}
+
+const rs = {
+  screen:{ position:"fixed",inset:0,zIndex:150,background:C.bg,overflowY:"auto",WebkitOverflowScrolling:"touch",
+    fontFamily:"'Noto Sans KR','Apple SD Gothic Neo',sans-serif",color:C.text },
+  sticky:{ position:"sticky",top:0,zIndex:2,background:"rgba(240,244,232,0.96)",backdropFilter:"blur(14px)",borderBottom:`1px solid ${C.border}` },
+  header:{ maxWidth:700,margin:"0 auto",padding:"12px 16px 8px",display:"flex",alignItems:"center",justifyContent:"space-between",boxSizing:"border-box" },
+  backBtn:{ width:56,background:"none",border:"none",color:C.accent,fontWeight:800,fontSize:14,cursor:"pointer",padding:0,textAlign:"left" },
+  headerTitle:{ fontSize:17,fontWeight:900,color:C.text },
+  tabs:{ maxWidth:700,margin:"0 auto",padding:"0 16px 10px",display:"flex",gap:6,boxSizing:"border-box" },
+  tab:{ flex:1,background:C.white,border:`1px solid ${C.border}`,borderRadius:10,padding:"8px 0",color:C.accent,fontWeight:700,fontSize:13,cursor:"pointer" },
+  tabActive:{ background:C.accent,border:`1px solid ${C.accent}`,color:"#fff" },
+  body:{ maxWidth:700,margin:"0 auto",padding:"14px 16px 60px",display:"flex",flexDirection:"column",gap:12,boxSizing:"border-box" },
+  card:{ background:C.white,border:`1px solid ${C.border}`,borderRadius:16,padding:16,textAlign:"left",boxShadow:"0 1px 4px rgba(0,0,0,0.04)" },
+  note:{ fontSize:11.5,color:C.sub },
+  rankBadge:{ width:22,height:22,borderRadius:"50%",background:C.bg2,color:C.sub,fontSize:12,fontWeight:800,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0 },
+  rankBadgeTop:{ background:C.accent,color:"#fff" },
+  songLink:{ background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left",fontSize:14,fontWeight:800,color:C.text,
+    textDecoration:"underline",textDecorationColor:C.border,textUnderlineOffset:3,wordBreak:"keep-all",overflowWrap:"anywhere" },
+  personRow:{ borderTop:`1px solid ${C.border}`,paddingTop:12,marginTop:12 },
+  personHead:{ width:"100%",display:"flex",alignItems:"baseline",gap:8,background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left" },
+  nickname:{ background:C.accentBg,color:C.accent,borderRadius:12,padding:"3px 10px",fontSize:12,fontWeight:800 },
+  subBlock:{ marginTop:14,paddingTop:12,borderTop:`1px dashed ${C.border}` },
+  subTitle:{ fontSize:13,fontWeight:800,color:C.text },
+};
+
 const s = {
   root:{ minHeight:"100vh", background:C.bg, colorScheme:"light", fontFamily:"'Noto Sans KR','Apple SD Gothic Neo',sans-serif", color:C.text },
   header:{ position:"sticky",top:0,zIndex:100,background:"rgba(240,244,232,0.96)",backdropFilter:"blur(14px)",borderBottom:`1px solid ${C.border}` },
@@ -1457,7 +2009,7 @@ const s = {
   chipDot:{ width:7,height:7,borderRadius:"50%",flexShrink:0 },
   list:{ display:"flex",flexDirection:"column",gap:8 },
   empty:{ textAlign:"center",padding:"48px 0",color:C.sub,display:"flex",flexDirection:"column",alignItems:"center" },
-  row:{ background:C.white,borderRadius:14,overflow:"hidden",boxShadow:"0 1px 4px rgba(0,0,0,0.06)",border:`1px solid ${C.border}` },
+  row:{ scrollMarginTop:72,background:C.white,borderRadius:14,overflow:"hidden",boxShadow:"0 1px 4px rgba(0,0,0,0.06)",border:`1px solid ${C.border}` },
   rowMain:{ display:"flex",alignItems:"center",gap:12,padding:"12px 14px",cursor:"pointer" },
   rowNum:{ fontSize:12,color:C.border,fontWeight:700,minWidth:22 },
   rowThumb:{ flexShrink:0,width:52,height:52,borderRadius:8,overflow:"hidden" },
@@ -1476,7 +2028,10 @@ const s = {
   ytBtn:{ flex:1,background:"#FF0000",color:"#fff",border:"none",borderRadius:8,padding:"8px 0",fontSize:13,cursor:"pointer",fontWeight:700,textDecoration:"none",display:"flex",alignItems:"center",justifyContent:"center" },
   detailComment:{ fontSize:14,color:C.sub,lineHeight:1.6,margin:"8px 0 12px",background:C.bg2,borderRadius:10,padding:"10px 14px",whiteSpace:"pre-wrap" },
   detailFooter:{ display:"flex",justifyContent:"space-between",fontSize:12,color:C.sub,paddingTop:10,borderTop:`1px solid ${C.border}` },
-  archive:{ marginTop:40 },
+  archive:{ marginTop:36,paddingTop:18,borderTop:`1px solid ${C.border}` },
+  groupLabel:{ fontSize:12,fontWeight:800,color:C.sub,letterSpacing:1,marginBottom:12 },
+  recapCard:{ width:"100%",display:"flex",alignItems:"center",gap:14,background:C.accentBg,border:`1px solid ${C.border}`,borderRadius:16,
+    padding:"18px 18px",cursor:"pointer",textAlign:"left",marginBottom:20,boxSizing:"border-box" },
   sectionTitle:{ fontSize:16,fontWeight:800,marginBottom:14,color:C.text },
   archiveDropBtn:{ background:C.bg2,border:`1px solid ${C.border}`,borderRadius:20,padding:"6px 14px",cursor:"pointer",fontSize:13,fontWeight:700,color:C.accent,display:"flex",alignItems:"center",gap:6,whiteSpace:"nowrap" },
   archiveDropList:{ marginTop:10,border:`1px solid ${C.border}`,borderRadius:14,background:C.white,maxHeight:260,overflowY:"auto" },
