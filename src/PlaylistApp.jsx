@@ -44,6 +44,32 @@ function getMonthLabel(ms) {
 function getMonthShort(ms) {
   const [y,m]=ms.split("-"); return `${y.slice(2)}.${parseInt(m)}`;
 }
+// 기기 로컬 시간 기준 YYYY-MM-DD
+function localDateStr(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+function shiftMonth(ms, n) {
+  const [y,m]=ms.split("-").map(Number);
+  const d=new Date(y, m-1+n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+}
+function monthDiff(from, to) {
+  const [fy,fm]=from.split("-").map(Number), [ty,tm]=to.split("-").map(Number);
+  return (ty-fy)*12 + (tm-fm);
+}
+function normName(n) { return (n||"").trim().toLowerCase(); }
+
+// 테마 담당: config/themeHosts = { order:[이름], baseMonth:"YYYY-MM", baseHost:이름, overrides:{ "YYYY-MM": 이름 } }
+function isHostConfigured(cfg) { return !!(cfg?.order?.length && cfg.baseMonth); }
+function rotationHost(cfg, month) {
+  if (!isHostConfigured(cfg)) return null;
+  const order = cfg.order, n = order.length;
+  const base = Math.max(0, order.findIndex(x=>normName(x)===normName(cfg.baseHost)));
+  return order[(((base + monthDiff(cfg.baseMonth, month)) % n) + n) % n];
+}
+function hostFor(cfg, month) {
+  return cfg?.overrides?.[month] || rotationHost(cfg, month);
+}
 
 export default function PlaylistApp() {
   const [songs, setSongs] = useState([]);
@@ -83,7 +109,7 @@ export default function PlaylistApp() {
   const [commentCounts, setCommentCounts] = useState({});
   const [editingTheme, setEditingTheme] = useState(null);
   const [editingThemeVal, setEditingThemeVal] = useState("");
-  const [form, setForm] = useState({title:"",artist:"",youtubeUrl:"",mood:[],recommender:"",comment:"",date:new Date().toISOString().slice(0,10)});
+  const [form, setForm] = useState({title:"",artist:"",youtubeUrl:"",mood:[],recommender:"",comment:"",date:localDateStr()});
   const [previewId, setPreviewId] = useState(null);
   const [inlineTag, setInlineTag] = useState("");
   const [themeForm, setThemeForm] = useState({month:"",theme:""});
@@ -99,7 +125,12 @@ export default function PlaylistApp() {
   const [themeEditMode, setThemeEditMode] = useState(false);
   const [tagEditMode, setTagEditMode] = useState(false);
 
-  const currentMonth = new Date().toISOString().slice(0,7);
+  // 테마 담당 순서
+  const [hostCfg, setHostCfg] = useState({});
+  const [hostDraft, setHostDraft] = useState({order:[],baseMonth:"",baseHost:""});
+  const [newHostName, setNewHostName] = useState("");
+
+  const currentMonth = localDateStr().slice(0,7);
   const activeMonth = selectedMonth || currentMonth;
   const months = [...new Set(songs.map(s=>s.month))].sort().reverse();
   const thisMonthSongs = songs.filter(s=>s.month===activeMonth);
@@ -210,6 +241,9 @@ export default function PlaylistApp() {
         setDoc(doc(db, "config", "moods"), { list: DEFAULT_MOODS });
       }
     });
+    const unsubHosts = onSnapshot(doc(db, "config", "themeHosts"), snapshot => {
+      setHostCfg(snapshot.exists() ? snapshot.data() : {});
+    });
     const unsubComments = onSnapshot(collectionGroup(db, "comments"), snapshot => {
       const counts = {};
       snapshot.docs.forEach(d => {
@@ -218,7 +252,7 @@ export default function PlaylistApp() {
       });
       setCommentCounts(counts);
     });
-    return () => { unsubSongs(); unsubThemes(); unsubMoods(); unsubComments(); };
+    return () => { unsubSongs(); unsubThemes(); unsubMoods(); unsubHosts(); unsubComments(); };
   }, []);
 
   useEffect(()=>{ setPreviewId(form.youtubeUrl?extractYoutubeId(form.youtubeUrl):null); },[form.youtubeUrl]);
@@ -296,7 +330,7 @@ export default function PlaylistApp() {
 
   function openAddSong() {
     const stored = localStorage.getItem("cccc_nickname") || "";
-    setForm({title:"",artist:"",youtubeUrl:"",mood:[],recommender:stored,comment:"",date:new Date().toISOString().slice(0,10)});
+    setForm({title:"",artist:"",youtubeUrl:"",mood:[],recommender:stored,comment:"",date:localDateStr()});
     setInlineTag("");
     setShowAddSong(true);
   }
@@ -304,9 +338,9 @@ export default function PlaylistApp() {
   async function handleAddSong() {
     if(!form.title||!form.artist||!form.recommender){ toast("제목, 가수, 추천인은 필수예요!"); return; }
     const youtubeId=extractYoutubeId(form.youtubeUrl)||"";
-    const date=form.date||new Date().toISOString().slice(0,10);
+    const date=form.date||localDateStr();
     await addDoc(collection(db,"songs"),{title:form.title,artist:form.artist,youtubeId,mood:form.mood,recommender:form.recommender,comment:form.comment,date,month:date.slice(0,7),createdAt:serverTimestamp()});
-    setForm({title:"",artist:"",youtubeUrl:"",mood:[],recommender:"",comment:"",date:new Date().toISOString().slice(0,10)});
+    setForm({title:"",artist:"",youtubeUrl:"",mood:[],recommender:"",comment:"",date:localDateStr()});
     setInlineTag(""); setShowAddSong(false); toast("🎵 곡이 추가됐어요!");
   }
 
@@ -385,7 +419,7 @@ export default function PlaylistApp() {
     }
     const iso = raw.match(/\d{4}-\d{2}-\d{2}/);
     if (iso) return iso[0];
-    return new Date().toISOString().slice(0,10);
+    return localDateStr();
   }
   async function handleImportCSV() {
     console.log("버튼 클릭됨");
@@ -483,6 +517,60 @@ export default function PlaylistApp() {
     toast(`✅ ${getMonthLabel(themeForm.month)} 테마 저장됨!`);
     setThemeForm({month:"",theme:""});
   }
+  function toggleThemeEdit() {
+    if (!themeEditMode) {
+      setHostDraft({
+        order: [...(hostCfg.order||[])],
+        baseMonth: hostCfg.baseMonth || currentMonth,
+        baseHost: hostCfg.baseHost || hostCfg.order?.[0] || "",
+      });
+      setNewHostName("");
+    }
+    setThemeEditMode(v=>!v);
+  }
+  function addHostName() {
+    const name = newHostName.trim(); if (!name) return;
+    if (hostDraft.order.some(x=>normName(x)===normName(name))) { toast("이미 있는 이름이에요!"); return; }
+    setHostDraft(d=>({...d, order:[...d.order,name], baseHost: d.baseHost || name}));
+    setNewHostName("");
+  }
+  function moveHost(i, dir) {
+    setHostDraft(d=>{
+      const j=i+dir; if (j<0||j>=d.order.length) return d;
+      const order=[...d.order]; [order[i],order[j]]=[order[j],order[i]];
+      return {...d, order};
+    });
+  }
+  function removeHost(i) {
+    setHostDraft(d=>{
+      const order=d.order.filter((_,k)=>k!==i);
+      const baseHost=order.some(x=>normName(x)===normName(d.baseHost)) ? d.baseHost : (order[0]||"");
+      return {...d, order, baseHost};
+    });
+  }
+  async function saveHostOrder() {
+    const {order, baseMonth, baseHost} = hostDraft;
+    if (order.length>0 && (!baseMonth || !baseHost)) { toast("기준 연월과 담당자를 골라주세요!"); return; }
+    // 사람 목록이 바뀌면 지난 달 담당자는 이전 계산값으로 고정해서 과거 기록이 바뀌지 않게
+    const overrides = {...(hostCfg.overrides||{})};
+    const orderChanged = (hostCfg.order||[]).join("\n") !== order.join("\n");
+    if (orderChanged && isHostConfigured(hostCfg)) {
+      const pastMonths = new Set([...months, ...Object.keys(monthThemes)]);
+      pastMonths.forEach(m => {
+        if (m < currentMonth && !overrides[m]) {
+          const h = rotationHost(hostCfg, m);
+          if (h) overrides[m] = h;
+        }
+      });
+    }
+    await setDoc(doc(db,"config","themeHosts"),{order, baseMonth, baseHost, overrides});
+    toast("✅ 테마 담당 순서 저장됨!");
+  }
+  async function setMonthHost(m, name) {
+    const overrides = {...(hostCfg.overrides||{})};
+    if (name) overrides[m] = name; else delete overrides[m];
+    await setDoc(doc(db,"config","themeHosts"),{...hostCfg, overrides});
+  }
   async function addGlobalTag(){
     const tag=newTagInput.trim(); if(!tag) return;
     if(moods.includes(tag)){ toast("이미 있는 태그예요!"); return; }
@@ -568,6 +656,14 @@ export default function PlaylistApp() {
         <div style={s.hero}>
           <div style={s.heroLeft}>
             <span style={s.heroMonth}>{getMonthLabel(activeMonth)}</span>
+            {isHostConfigured(hostCfg)&&(
+              <div style={s.heroHost}>
+                <div>테마 담당 <b style={{color:C.accent}}>{hostFor(hostCfg,activeMonth)}</b></div>
+                {activeMonth===currentMonth&&(
+                  <div style={{opacity:0.8}}>다음 달은 {hostFor(hostCfg,shiftMonth(currentMonth,1))}</div>
+                )}
+              </div>
+            )}
             <h1 style={s.heroTitle}>{monthThemes[activeMonth]||"이달의 플레이리스트"}</h1>
             {selectedMonth&&(
               <button style={s.backBtn} onClick={()=>setSelectedMonth(null)}>← 이번 달로</button>
@@ -842,7 +938,7 @@ export default function PlaylistApp() {
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
               <h3 style={{...s.mgmtSub,marginBottom:0}}>📅 월별 테마 설정</h3>
               <button style={themeEditMode?s.editActiveBtn:s.editToggleBtn}
-                onClick={()=>setThemeEditMode(v=>!v)}>
+                onClick={toggleThemeEdit}>
                 {themeEditMode?"완료":"편집"}
               </button>
             </div>
@@ -862,6 +958,17 @@ export default function PlaylistApp() {
                   ) : (
                     <>
                       <span style={s.themeRowContent}>{theme}</span>
+                      {themeEditMode&&(isHostConfigured(hostCfg)||hostCfg.overrides?.[m]) ? (
+                        <select style={s.themeRowHostSelect} value={hostCfg.overrides?.[m]||""}
+                          onChange={e=>setMonthHost(m,e.target.value)}>
+                          <option value="">{rotationHost(hostCfg,m)||"자동"}</option>
+                          {[...new Set([...(hostCfg.order||[]), ...(hostCfg.overrides?.[m]?[hostCfg.overrides[m]]:[])])].map(n=>(
+                            <option key={n} value={n}>{n}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span style={s.themeRowHost}>{hostFor(hostCfg,m)||""}</span>
+                      )}
                       {themeEditMode&&<>
                         <button style={s.delBtn} onClick={()=>{setEditingTheme(m);setEditingThemeVal(theme);}}>✏️</button>
                         <button style={s.delBtn} onClick={async()=>{const n={...monthThemes};delete n[m];await setDoc(doc(db,"config","monthThemes"),n);}}>✕</button>
@@ -878,6 +985,65 @@ export default function PlaylistApp() {
                 value={themeForm.theme} onChange={e=>setThemeForm(f=>({...f,theme:e.target.value}))}/>
               <button style={s.submitBtn} onClick={saveTheme}>저장</button>
             </div>
+          </div>
+
+          {/* 테마 담당 순서 */}
+          <div style={s.mgmtBox}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+              <h3 style={{...s.mgmtSub,marginBottom:0}}>🔁 테마 담당 순서</h3>
+              <button style={themeEditMode?s.editActiveBtn:s.editToggleBtn}
+                onClick={toggleThemeEdit}>
+                {themeEditMode?"완료":"편집"}
+              </button>
+            </div>
+            {!themeEditMode ? (
+              isHostConfigured(hostCfg) ? (
+                <>
+                  <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                    {hostCfg.order.map((n,i)=>(
+                      <span key={n} style={s.hostChip}><span style={{color:C.sub,fontWeight:500}}>{i+1}</span> {n}</span>
+                    ))}
+                  </div>
+                  <div style={{fontSize:12,color:C.sub,marginTop:10}}>
+                    기준: {getMonthLabel(hostCfg.baseMonth)} {hostCfg.baseHost} 담당
+                  </div>
+                </>
+              ) : (
+                <div style={{fontSize:13,color:C.sub}}>아직 설정하지 않았어요. 편집을 눌러 순서를 정해주세요.</div>
+              )
+            ) : (
+              <>
+                {hostDraft.order.map((n,i)=>(
+                  <div key={n} style={s.hostRow}>
+                    <span style={{width:22,fontSize:12,color:C.sub,fontWeight:700,flexShrink:0}}>{i+1}</span>
+                    <span style={{flex:1,fontSize:14,fontWeight:600,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{n}</span>
+                    <button style={s.delBtn} disabled={i===0} onClick={()=>moveHost(i,-1)}>▲</button>
+                    <button style={s.delBtn} disabled={i===hostDraft.order.length-1} onClick={()=>moveHost(i,1)}>▼</button>
+                    <button style={s.delBtn} onClick={()=>removeHost(i)}>✕</button>
+                  </div>
+                ))}
+                <div style={{display:"flex",gap:8,marginTop:10}}>
+                  <input style={{...s.input,flex:1}} placeholder="이름 추가"
+                    value={newHostName} onChange={e=>setNewHostName(e.target.value)}
+                    onKeyDown={e=>e.key==="Enter"&&addHostName()}/>
+                  <button style={s.submitBtn} onClick={addHostName}>추가</button>
+                </div>
+                {hostDraft.order.length>0&&(
+                  <>
+                    <FL>기준 (이 달의 담당자)</FL>
+                    <div style={{display:"flex",gap:8}}>
+                      <input style={{...s.input,flex:1,minWidth:0}} type="month" value={hostDraft.baseMonth}
+                        onChange={e=>setHostDraft(d=>({...d,baseMonth:e.target.value}))}/>
+                      <select style={{...s.input,flex:1,minWidth:0}} value={hostDraft.baseHost}
+                        onChange={e=>setHostDraft(d=>({...d,baseHost:e.target.value}))}>
+                        {hostDraft.order.map(n=><option key={n} value={n}>{n}</option>)}
+                      </select>
+                    </div>
+                  </>
+                )}
+                <button style={{...s.submitBtn,width:"100%",marginTop:12}} onClick={saveHostOrder}>순서 저장</button>
+              </>
+            )}
           </div>
 
           {/* 무드 태그 */}
@@ -1149,7 +1315,7 @@ function ReactionSection({ songId }) {
     await addDoc(collection(db,'reactions',songId,'comments'), {
       nickname: nickname.trim(),
       text: commentText.trim(),
-      date: new Date().toISOString().slice(0,10),
+      date: localDateStr(),
       createdAt: Date.now(),
     });
     setCommentText('');
@@ -1163,7 +1329,7 @@ function ReactionSection({ songId }) {
       replies: arrayUnion({
         nickname: replyNickname.trim(),
         text: replyText.trim(),
-        date: new Date().toISOString().slice(0,10),
+        date: localDateStr(),
         createdAt: Date.now(),
       })
     });
@@ -1268,6 +1434,7 @@ const s = {
   hero:{ background:C.bg2,border:`1px solid ${C.border}`,borderRadius:16,padding:"24px 20px 20px",margin:"18px 0 0" },
   heroLeft:{ display:"flex",flexDirection:"column",alignItems:"flex-start" },
   heroMonth:{ fontSize:12,color:C.sub,fontWeight:600,letterSpacing:1 },
+  heroHost:{ fontSize:12,color:C.sub,marginTop:4,lineHeight:1.5 },
   heroTitle:{ fontSize:22,fontWeight:900,margin:"4px 0 4px",color:C.text },
   backBtn:{ background:C.bg3,border:`1px solid ${C.border}`,borderRadius:12,padding:"4px 12px",color:C.sub,fontSize:12,cursor:"pointer",fontWeight:700 },
   playbar:{ background:C.bg2,border:`1px solid ${C.border}`,borderRadius:12,padding:"12px 16px",margin:"12px 0",display:"flex",flexDirection:"column",gap:0 },
@@ -1344,6 +1511,10 @@ const s = {
   themeRow:{ display:"flex",alignItems:"flex-start",gap:8,padding:"8px 0",borderBottom:`1px solid ${C.border}`,textAlign:"left" },
   themeRowMonth:{ fontWeight:700,fontSize:14,width:56,flexShrink:0,color:C.text,textAlign:"left" },
   themeRowContent:{ flex:1,fontSize:13,color:C.accent,fontWeight:600,textAlign:"left",overflow:"hidden",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical" },
+  themeRowHost:{ width:64,flexShrink:0,fontSize:12,color:C.sub,fontWeight:600,textAlign:"right",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",paddingTop:1 },
+  themeRowHostSelect:{ width:64,flexShrink:0,fontSize:12,color:C.accent,fontWeight:600,background:C.white,border:`1px solid ${C.border}`,borderRadius:6,padding:"1px 2px" },
+  hostChip:{ background:C.white,border:`1px solid ${C.border}`,borderRadius:14,padding:"4px 10px",fontSize:13,fontWeight:700,color:C.text },
+  hostRow:{ display:"flex",alignItems:"center",gap:4,padding:"6px 0",borderBottom:`1px solid ${C.border}` },
   delBtn:{ background:"none",border:"none",color:C.sub,fontSize:13,cursor:"pointer",padding:"2px 6px",fontWeight:700 },
   editToggleBtn:{ background:"none",border:`1px solid ${C.border}`,borderRadius:14,padding:"4px 12px",color:C.sub,fontSize:12,fontWeight:700,cursor:"pointer" },
   editActiveBtn:{ background:C.accent,border:`1px solid ${C.accent}`,borderRadius:14,padding:"4px 12px",color:"#fff",fontSize:12,fontWeight:700,cursor:"pointer" },
