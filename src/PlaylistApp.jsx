@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from "react";
+import { domToBlob } from "modern-screenshot";
 import { db } from "./firebase";
 import {
   collection, collectionGroup, doc, getDocs, addDoc, deleteDoc, updateDoc, setDoc, onSnapshot, query, orderBy, serverTimestamp, arrayUnion
@@ -1776,7 +1777,9 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
   const [extra, setExtra] = useState(null);
   const [openPerson, setOpenPerson] = useState(null);
   const [curKey, setCurKey] = useState("intro");
+  const [saving, setSaving] = useState(false);
   const touchRef = useRef(null);
+  const screenRef = useRef(null);
 
   useEffect(() => {
     let alive = true;
@@ -2146,6 +2149,47 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
     if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)*1.5) go(dx < 0 ? 1 : -1);
   }
 
+  // 지금 보이는 카드를 이미지로 저장 (스크롤에 가려진 부분까지 펼쳐서)
+  async function saveImage() {
+    const el = screenRef.current;
+    if (!el || saving) return;
+    setSaving(true);
+    try {
+      const scroller = el.querySelector(".rc-scroll");
+      const hidden = scroller ? scroller.scrollHeight - scroller.clientHeight : 0;
+      const blob = await domToBlob(el, {
+        scale: 2,
+        backgroundColor: theme.bg,
+        height: el.clientHeight + hidden,
+        style: { position:"relative", inset:"auto" },
+        onCloneNode: cloned => {
+          cloned.querySelectorAll("*").forEach(n => { n.style.animation = "none"; n.style.transition = "none"; });
+          // 버튼 같은 조작용 요소는 자리만 남기고 숨김
+          cloned.querySelectorAll("[data-noshot]").forEach(n => { n.style.visibility = "hidden"; });
+          const sc = cloned.querySelector(".rc-scroll");
+          if (sc) sc.style.overflow = "visible";
+        },
+      });
+      const file = new File([blob], `${headerTitle}-${idx+1}.png`, { type:"image/png" });
+      // 휴대폰은 공유 시트(사진 저장/인스타 등), 컴퓨터는 바로 다운로드
+      const mobile = window.matchMedia("(pointer: coarse)").matches;
+      if (mobile && navigator.canShare?.({ files:[file] })) {
+        try { await navigator.share({ files:[file], title:headerTitle }); return; }
+        catch (err) { if (err.name === "AbortError") return; }
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = file.name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      console.error("리캡 이미지 저장 실패:", err);
+      alert("이미지를 만들지 못했어요. 잠시 후 다시 시도해 주세요.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   let content;
   if (slide.key==="intro") {
     content = (
@@ -2163,7 +2207,7 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
           ))}
         </div>
         {r.total>0&&(
-          <button style={{...st.pillBtn,background:"#fff",color:"#111",marginTop:28}} onClick={()=>go(1)}>시작하기</button>
+          <button style={{...st.pillBtn,background:"#fff",color:"#111",marginTop:28}} onClick={()=>go(1)} data-noshot>시작하기</button>
         )}
         {!extra&&<div style={{...st.note,marginTop:16}}>반응과 댓글을 불러오는 중…</div>}
       </div>
@@ -2174,7 +2218,7 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
         <div style={{fontSize:56,lineHeight:1,marginBottom:18}}>🎶</div>
         <div style={{...st.title,color:theme.fg}}>{period}도<br/>함께 들어줘서 고마워요</div>
         <div style={st.sub}>{r.total}곡의 플레이리스트가 쌓였어요</div>
-        <div style={{display:"flex",gap:10,marginTop:32,justifyContent:"center",flexWrap:"wrap"}}>
+        <div style={{display:"flex",gap:10,marginTop:32,justifyContent:"center",flexWrap:"wrap"}} data-noshot>
           <button style={{...st.pillBtn,background:"transparent",color:"#fff",border:"1.5px solid rgba(255,255,255,0.5)"}}
             onClick={()=>setCurKey("intro")}>처음부터 다시</button>
           <button style={{...st.pillBtn,background:"#fff",color:"#111"}} onClick={onBack}>홈으로</button>
@@ -2198,7 +2242,7 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
   }
 
   return (
-    <div style={{...st.screen,background:theme.bg}} onClick={onTap} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+    <div ref={screenRef} style={{...st.screen,background:theme.bg}} onClick={onTap} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
       <style>{STORY_CSS}</style>
       <div key={"bg-"+slide.key} style={st.bgLayer}>
         <div style={{...st.blob,background:theme.blobs[0],top:"-18%",left:"-25%",animation:"rcDrift1 14s ease-in-out infinite"}}/>
@@ -2208,7 +2252,7 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
         <div style={st.grain}/>
       </div>
       <div style={st.frame}>
-        <div style={st.progress}>
+        <div style={st.progress} data-noshot>
           {slides.map((x,i)=>(
             <div key={x.key} style={st.seg}>
               <div style={{...st.segFill,width:i<=idx?"100%":"0%"}}/>
@@ -2216,14 +2260,15 @@ function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClic
           ))}
         </div>
         <div style={st.topRow}>
-          <span style={{width:36}}/>
+          <button style={{...st.closeBtn,opacity:saving?0.5:1}} onClick={saveImage} disabled={saving}
+            aria-label="이미지로 저장" title="이미지로 저장" data-noshot>{saving ? "…" : "⤓"}</button>
           <div style={st.topTitle}>{headerTitle}</div>
-          <button style={st.closeBtn} onClick={onBack} aria-label="닫기">✕</button>
+          <button style={st.closeBtn} onClick={onBack} aria-label="닫기" data-noshot>✕</button>
         </div>
         <div className="rc-scroll" style={st.body}>
           <div key={slide.key+"|"+range} className="rc-in" style={st.inner}>{content}</div>
         </div>
-        <div style={st.footer}>
+        <div style={st.footer} data-noshot>
           {idx===0&&slides.length>1 ? "화면을 누르거나 옆으로 밀어서 넘겨요" : `${idx+1} / ${slides.length}`}
         </div>
       </div>
