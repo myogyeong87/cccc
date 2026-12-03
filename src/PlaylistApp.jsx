@@ -72,8 +72,8 @@ function hostFor(cfg, month) {
 }
 
 // ── 리캡 ──────────────────────────────────────────────
-const RECAP_NAME = "리캡";
-const RECAP_ICON = "🎁";
+const RECAP_NAME = "리와인드";
+const RECAP_ICON = "📼";
 
 const TIME_SLOTS = [
   { key:"dawn",    label:"새벽", from:0,  to:5  },
@@ -110,7 +110,34 @@ function cosine(a, b) {
   return na && nb ? dot / Math.sqrt(na*nb) : 0;
 }
 
-function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, cmtCounts }) {
+// 사람끼리 짝지어 닮은 정도 계산 (높은 순)
+function pairSims(list, vecOf) {
+  const all = [];
+  for (let i=0;i<list.length;i++) for (let j=i+1;j<list.length;j++)
+    all.push({ a:list[i], b:list[j], sim:cosine(vecOf(list[i]), vecOf(list[j])) });
+  return all.sort((x,y)=>y.sim-x.sim);
+}
+function bestPairs(all) {
+  const best = all.length ? all[0].sim : 0;
+  return best > 0 ? all.filter(x=>Math.abs(x.sim-best)<1e-9) : [];
+}
+function modeHour(entries) {
+  const hours = Array(24).fill(0);
+  entries.forEach(x=>hours[x.h]++);
+  return hours.indexOf(Math.max(...hours));
+}
+function hourLabel(h) {
+  if (h < 6) return `새벽 ${h}시`;
+  if (h < 12) return `오전 ${h}시`;
+  if (h === 12) return "낮 12시";
+  if (h < 18) return `오후 ${h-12}시`;
+  if (h < 21) return `저녁 ${h-12}시`;
+  return `밤 ${h-12}시`;
+}
+const SLOT_TYPE = { dawn:"새벽형", morning:"아침형", day:"낮형", evening:"저녁형", night:"밤형" };
+const SLOT_COLOR = { dawn:"#6A4CFF", morning:"#FFD166", day:"#2EE6C5", evening:"#FF7A5C", night:"#C9B8FF" };
+
+function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, cmtCounts, cmtAuthors = [] }) {
   const year = currentMonth.slice(0,4);
   const songs = allSongs.filter(s => range==="month" ? s.month===currentMonth
     : range==="year" ? (s.month||"").startsWith(year) : true);
@@ -122,8 +149,9 @@ function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, c
   const recLabel = s => (s.recommender||"").trim();
 
   // 가수 / DJ
-  const artists = rankTop(groupBy(songs, s=>normName(s.artist), s=>(s.artist||"").trim()));
-  const djs = rankTop(groupBy(songs, recKey, recLabel));
+  const artistGroups = groupBy(songs, s=>normName(s.artist), s=>(s.artist||"").trim());
+  const artists = rankTop(artistGroups, 5);
+  const djs = rankTop(groupBy(songs, recKey, recLabel), Infinity);
 
   // 사람별 취향
   const people = groupBy(songs, recKey, recLabel).map(p => {
@@ -138,15 +166,19 @@ function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, c
   const tasteMain = people.filter(p=>p.count>=3);
   const tasteRest = people.filter(p=>p.count<3);
 
-  let pairs = [];
-  const vecPeople = tasteMain.filter(p=>p.tagMap.size>0);
-  if (vecPeople.length >= 2) {
-    const all = [];
-    for (let i=0;i<vecPeople.length;i++) for (let j=i+1;j<vecPeople.length;j++)
-      all.push({ a:vecPeople[i], b:vecPeople[j], sim:cosine(vecPeople[i].tagMap, vecPeople[j].tagMap) });
-    const best = Math.max(...all.map(x=>x.sim));
-    if (best > 0) pairs = all.filter(x=>Math.abs(x.sim-best)<1e-9);
-  }
+  const pairsAll = pairSims(tasteMain.filter(p=>p.tagMap.size>0), p=>p.tagMap);
+  const pairs = bestPairs(pairsAll);
+
+  // 누가 어떤 가수를 좋아할까: 사람별로 2곡 이상 추천한 가수 중 1위
+  const favArtists = people.map(p => ({
+    person:p,
+    top:rankTop(groupBy(p.items, s=>normName(s.artist), s=>(s.artist||"").trim()), 1).filter(x=>x.count>=2),
+  })).filter(x=>x.top.length);
+  // 같이 좋아하는 가수: 두 명 이상이 추천한 가수
+  const sharedArtists = artistGroups
+    .map(a => ({ ...a, people:[...new Map(a.items.map(s=>[recKey(s), recLabel(s)])).values()] }))
+    .filter(a=>a.people.length>=2)
+    .sort((a,b)=>b.people.length-a.people.length || b.count-a.count || a.label.localeCompare(b.label,"ko"));
 
   const tagOwners = new Map();
   people.forEach(p => p.tagMap.forEach((_,t) => tagOwners.set(t, [...(tagOwners.get(t)||[]), p])));
@@ -213,21 +245,56 @@ function computeRecap({ allSongs, range, currentMonth, monthThemes, emojiSums, c
   });
   const slotCounts = TIME_SLOTS.map(t=>({ ...t, count:timed.filter(x=>x.slot===t.key).length }));
   const bestSlot = Math.max(...slotCounts.map(x=>x.count));
-  const byPersonIn = slots => {
-    const list = groupBy(timed.filter(x=>slots.includes(x.slot)), x=>recKey(x.song), x=>recLabel(x.song));
-    const best = Math.max(0, ...list.map(x=>x.count));
-    return best > 0 ? list.filter(x=>x.count===best).sort((a,b)=>a.label.localeCompare(b.label,"ko")) : [];
-  };
-  const owls = byPersonIn(["night","dawn"]);
-  const earlyBirds = byPersonIn(["morning"]);
+  // 시간대별 사람 순위 (전원). 1위는 그 시간대에 가장 자주 올린 시각도 같이
+  const rankIn = slots => rankTop(groupBy(timed.filter(x=>slots.includes(x.slot)), x=>recKey(x.song), x=>recLabel(x.song)), Infinity)
+    .map(x=>({ ...x, peakHour:modeHour(x.items) }));
+  const owlRank = rankIn(["night","dawn"]);
+  const earlyRank = rankIn(["morning"]);
+  const owls = owlRank.filter(x=>x.rank===1);
+  const earlyBirds = earlyRank.filter(x=>x.rank===1);
+
+  // 우리들의 시계: 사람별 시간대 분포 (시간 기록 3곡 이상)
+  const clock = groupBy(timed, x=>recKey(x.song), x=>recLabel(x.song))
+    .filter(p=>p.count>=3)
+    .map(p => {
+      const slots = TIME_SLOTS.map(t=>({ ...t, count:p.items.filter(x=>x.slot===t.key).length }));
+      const best = Math.max(...slots.map(x=>x.count));
+      return { ...p, slots, types:slots.filter(x=>x.count===best).map(x=>SLOT_TYPE[x.key]), peakHour:modeHour(p.items),
+        vec:new Map(slots.map(x=>[x.key, x.count])) };
+    })
+    .sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"ko"));
+  const timePairsAll = pairSims(clock, p=>p.vec);
+  const timePairs = bestPairs(timePairsAll);
+
+  // 매달 첫 곡: 날짜가 가장 이른 곡. 같은 날이면 시각으로 가리고, 시각을 모르면 그날 곡 모두 공동
+  const minuteOf = new Map(timed.map(x=>[x.song.id, x.h*60+x.m]));
+  const firstSongs = groupBy(songs, s=>s.month, s=>s.month).map(g => {
+    const minDate = g.items.map(s=>s.date||"").filter(Boolean).sort()[0];
+    let cand = minDate ? g.items.filter(s=>s.date===minDate)
+      : [...g.items].sort((a,b)=>(createdMs(a)??Infinity)-(createdMs(b)??Infinity)).slice(0,1);
+    if (cand.length>1 && cand.every(s=>minuteOf.has(s.id))) {
+      const t = Math.min(...cand.map(s=>minuteOf.get(s.id)));
+      cand = cand.filter(s=>minuteOf.get(s.id)===t);
+    }
+    return { month:g.key, songs:cand, tied:cand.length>1 };
+  }).sort((a,b)=>a.month.localeCompare(b.month));
+  // 한 달에 같은 사람이 공동 첫 곡을 여러 개 올렸어도 1번으로
+  const firstRank = rankTop(groupBy(firstSongs.flatMap(f=>[...new Map(f.songs.map(s=>[recKey(s), s])).values()]),
+    recKey, recLabel), Infinity);
+
+  // 댓글 수다쟁이 (답글 포함, 이 범위 곡에 단 것만)
+  const songIds = new Set(songs.map(s=>s.id));
+  const talkers = rankTop(groupBy(cmtAuthors.filter(x=>songIds.has(x.songId)),
+    x=>normName(x.nickname), x=>(x.nickname||"").trim()), Infinity);
   const lateList = timed.filter(x=>x.h<=5);
   const lateMax = Math.max(-1, ...lateList.map(x=>x.h*60+x.m));
   const latest = lateList.filter(x=>x.h*60+x.m===lateMax);
 
   return {
-    total: songs.length, artists, djs, tasteMain, tasteRest, pairs, uniqueTags,
+    total: songs.length, artistCount: artistGroups.length, peopleCount: people.length, artists, djs, tasteMain, tasteRest, pairs, uniqueTags,
     mostTagged, mostReacted, mostCommented, popularTags, dupes, monthly,
     timedCount: timed.length, slotCounts, bestSlot, owls, earlyBirds, latest,
+    pairsAll, favArtists, sharedArtists, owlRank, earlyRank, clock, timePairs, timePairsAll, talkers, timed, songs, firstSongs, firstRank,
     tagsOf,
   };
 }
@@ -247,6 +314,7 @@ export default function PlaylistApp() {
   const [playlistIdx, setPlaylistIdx] = useState(0);
   const [playlistType, setPlaylistType] = useState("month"); // "month"|"all"|"tag"
   const [tagPlayMood, setTagPlayMood] = useState(null);
+  const [mixPlay, setMixPlay] = useState(null); // 리와인드 믹스 { title, songs }
   const [showTagPlay, setShowTagPlay] = useState(false);
 
   const [showAddSong, setShowAddSong] = useState(false);
@@ -299,6 +367,9 @@ export default function PlaylistApp() {
   const activeMonth = selectedMonth || currentMonth;
   const months = [...new Set(songs.map(s=>s.month))].sort().reverse();
   const thisMonthSongs = songs.filter(s=>s.month===activeMonth);
+  const yearSongs = songs.filter(s=>(s.month||"").startsWith(currentMonth.slice(0,4)));
+  const yearSongCount = yearSongs.length;
+  const yearPeopleCount = new Set(yearSongs.map(s=>normName(s.recommender)).filter(Boolean)).size;
   const searchResults = (() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
@@ -339,7 +410,8 @@ export default function PlaylistApp() {
   const tagPlaylistSongs = tagPlayMood
     ? songs.filter(s=>s.youtubeId&&s.youtubeId.length>5&&s.mood.includes(tagPlayMood))
     : [];
-  const activeSongs = playlistType==="all" ? allPlaylistSongs
+  const activeSongs = playlistType==="mix" ? (mixPlay?.songs||[])
+    : playlistType==="all" ? allPlaylistSongs
     : playlistType==="tag" ? tagPlaylistSongs
     : playlistSongs;
 
@@ -440,9 +512,9 @@ export default function PlaylistApp() {
     const id = pendingSongScrollRef.current;
     pendingSongScrollRef.current = null;
     requestAnimationFrame(() => {
-      document.getElementById(`song-${id}`)?.scrollIntoView({ behavior:"smooth", block:"start" });
+      document.getElementById(id)?.scrollIntoView({ behavior:"smooth", block:"start" });
     });
-  }, [view, expandedId, selectedMonth]);
+  }, [view, expandedId, selectedMonth, playlistMode]);
 
   function openRecap() {
     window.history.pushState({ view:"recap" }, "");
@@ -455,7 +527,20 @@ export default function PlaylistApp() {
   function goToSongFromRecap(song) {
     setSelectedMonth(song.month === currentMonth ? null : song.month);
     setExpandedId(song.id);
-    pendingSongScrollRef.current = song.id;
+    pendingSongScrollRef.current = `song-${song.id}`;
+    closeRecap();
+  }
+  // 리와인드의 테마별 플레이리스트 → 그 달로 이동해서 연속재생
+  function playThemeFromRecap(month) {
+    setSelectedMonth(month === currentMonth ? null : month);
+    setPlaylistType("month"); setPlaylistIdx(0); setPlaylistMode(true); setShowTagPlay(false);
+    pendingSongScrollRef.current = "playlist-player";
+    closeRecap();
+  }
+  function playMixFromRecap(mix) {
+    setMixPlay(mix);
+    setPlaylistType("mix"); setPlaylistIdx(0); setPlaylistMode(true); setShowTagPlay(false);
+    pendingSongScrollRef.current = "playlist-player";
     closeRecap();
   }
 
@@ -935,13 +1020,14 @@ export default function PlaylistApp() {
 
         {/* 연속재생 플레이어 */}
         {playlistMode && activeSongs.length>0 && (
-          <div style={s.playerCard}>
+          <div id="playlist-player" style={{...s.playerCard,scrollMarginTop:72}}>
             <div style={s.playerHeader}>
               <div>
                 <div style={s.playerTitle}>🎵 {activeSongs[playlistIdx].title}</div>
                 <div style={s.playerArtist}>🎤 {activeSongs[playlistIdx].artist} · {activeSongs[playlistIdx].recommender}
                   {playlistType==="all"&&<span style={{marginLeft:6,fontSize:11,color:C.accent,fontWeight:700}}>전체재생</span>}
                   {playlistType==="tag"&&<span style={{marginLeft:6,fontSize:11,color:C.accent,fontWeight:700}}>#{tagPlayMood}</span>}
+                  {playlistType==="mix"&&<span style={{marginLeft:6,fontSize:11,color:C.accent,fontWeight:700}}>{mixPlay?.title}</span>}
                 </div>
               </div>
               <button style={s.playerClose} onClick={stopPlaylist}>✕</button>
@@ -976,15 +1062,21 @@ export default function PlaylistApp() {
         <section style={s.archive}>
           <div style={s.groupLabel}>돌아보기</div>
           <button style={s.recapCard} onClick={openRecap}>
-            <span style={{fontSize:40,lineHeight:1,flexShrink:0}}>{RECAP_ICON}</span>
-            <div style={{flex:1,minWidth:0}}>
-              <div style={{fontSize:17,fontWeight:900,color:C.text}}>{RECAP_NAME}</div>
-              <div style={{fontSize:13,color:C.sub,marginTop:3}}>우리가 모은 노래로 보는 통계</div>
-              {currentMonth.endsWith("-12")&&(
-                <div style={{fontSize:11.5,color:C.accent,fontWeight:800,marginTop:6}}>올해 {RECAP_NAME}이 열렸어요</div>
-              )}
-            </div>
-            <span style={{fontSize:18,color:C.accent,flexShrink:0}}>›</span>
+            <span style={{...s.recapBlob,background:"#7C5CFF",top:-60,left:-50}}/>
+            <span style={{...s.recapBlob,background:"#2EE6C5",top:-70,right:-60,width:200}}/>
+            <span style={{...s.recapBlob,background:"#FF6A5C",bottom:-90,right:40,width:180}}/>
+            <span style={s.recapGrain}/>
+            <span style={{position:"relative",display:"block"}}>
+              <span style={{display:"block",fontSize:13,fontWeight:900,color:"#CDF564",letterSpacing:1}}>{currentMonth.slice(0,4)}</span>
+              <span style={{display:"block",fontSize:24,fontWeight:900,color:"#fff",marginTop:2,letterSpacing:-0.5}}>춘천춘천 {RECAP_NAME}</span>
+              <span style={{display:"block",fontSize:13,color:"rgba(255,255,255,0.75)",marginTop:6}}>
+                {currentMonth.endsWith("-12") ? `✦ 올해의 ${RECAP_NAME}가 열렸어요` : "우리가 함께 들은 한 해를 되감아 봐요"}
+              </span>
+              <span style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginTop:18,gap:10}}>
+                <span style={{fontSize:13,fontWeight:700,color:"rgba(255,255,255,0.85)"}}>{yearSongCount}곡 · {yearPeopleCount}명</span>
+                <span style={s.recapOpen}>열어보기 →</span>
+              </span>
+            </span>
           </button>
 
           {months.filter(m=>m!==currentMonth).length>0&&(
@@ -1405,7 +1497,7 @@ export default function PlaylistApp() {
 
       {view==="recap"&&(
         <RecapView songs={songs} monthThemes={monthThemes} moods={moods} currentMonth={currentMonth}
-          onBack={closeRecap} onSongClick={goToSongFromRecap}/>
+          onBack={closeRecap} onSongClick={goToSongFromRecap} onPlayTheme={playThemeFromRecap} onPlayMix={playMixFromRecap}/>
       )}
 
       {notif&&<div style={s.toast}>{notif}</div>}
@@ -1659,251 +1751,529 @@ function ReactionSection({ songId }) {
 
 const RECAP_RANGES = [["month","이번 달"],["year","올해"],["all","전체"]];
 
-function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClick }) {
+// 스토리 카드 색 조합 (배경 / 강조 글자 / 흐르는 빛 3개)
+const STORY_THEMES = [
+  { bg:"#15121c", fg:"#CDF564", blobs:["#7C5CFF","#2EE6C5","#FF6A5C"] },
+  { bg:"#1b1314", fg:"#FFA48E", blobs:["#FF4D6D","#3A86FF","#38E07B"] },
+  { bg:"#12101f", fg:"#B9ACFF", blobs:["#5B3CFF","#C6F432","#FF9F1C"] },
+  { bg:"#0f1916", fg:"#7FF0D4", blobs:["#1FBF8F","#FF5FA2","#4361EE"] },
+  { bg:"#2B1380", fg:"#FFFFFF", blobs:["#6A4CFF","#A6F15B","#FF7AD9"] },
+];
+const GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>")`;
+const STORY_CSS = `
+@keyframes rcIn { from { opacity:0; transform:translateY(18px) scale(0.98); } to { opacity:1; transform:none; } }
+@keyframes rcDrift1 { 0%,100% { transform:translate(0,0) scale(1); } 50% { transform:translate(8%,6%) scale(1.15); } }
+@keyframes rcDrift2 { 0%,100% { transform:translate(0,0) scale(1.1); } 50% { transform:translate(-10%,4%) scale(0.95); } }
+@keyframes rcDrift3 { 0%,100% { transform:translate(0,0) scale(1); } 50% { transform:translate(6%,-8%) scale(1.2); } }
+.rc-in { animation: rcIn .45s cubic-bezier(.2,.8,.2,1) both; }
+.rc-scroll::-webkit-scrollbar { display:none; }
+`;
+
+function RecapView({ songs, monthThemes, moods, currentMonth, onBack, onSongClick, onPlayTheme, onPlayMix }) {
   // 연 시점의 곡 목록으로 계산하고, 반응/댓글은 연 시점에 한 번만 불러옴
   const [snapshotSongs] = useState(songs);
   const [range, setRange] = useState("month");
   const [extra, setExtra] = useState(null);
   const [openPerson, setOpenPerson] = useState(null);
+  const [curKey, setCurKey] = useState("intro");
+  const touchRef = useRef(null);
 
   useEffect(() => {
     let alive = true;
     Promise.all([getDocs(collection(db,"reactions")), getDocs(collectionGroup(db,"comments"))])
       .then(([reactSnap, cmtSnap]) => {
-        const emojiSums = {}, cmtCounts = {};
+        const emojiSums = {}, cmtCounts = {}, cmtAuthors = [];
         reactSnap.docs.forEach(d => {
           emojiSums[d.id] = Object.values(d.data().emojis||{}).reduce((a,b)=>a+(Number(b)||0),0);
         });
         cmtSnap.docs.forEach(d => {
-          const songId = d.ref.parent.parent.id;
-          cmtCounts[songId] = (cmtCounts[songId]||0) + 1 + (d.data().replies?.length||0);
+          const songId = d.ref.parent.parent.id, c = d.data();
+          cmtCounts[songId] = (cmtCounts[songId]||0) + 1 + (c.replies?.length||0);
+          [c, ...(c.replies||[])].forEach(x => { if (x.nickname) cmtAuthors.push({ songId, nickname:x.nickname }); });
         });
-        if (alive) setExtra({ emojiSums, cmtCounts });
+        if (alive) setExtra({ emojiSums, cmtCounts, cmtAuthors });
       })
-      .catch(err => { console.error("리캡 반응/댓글 불러오기 실패:", err); if (alive) setExtra({ emojiSums:{}, cmtCounts:{} }); });
+      .catch(err => { console.error("리캡 반응/댓글 불러오기 실패:", err); if (alive) setExtra({ emojiSums:{}, cmtCounts:{}, cmtAuthors:[] }); });
     return () => { alive = false; };
   }, []);
 
   const r = useMemo(() => computeRecap({
     allSongs: snapshotSongs, range, currentMonth, monthThemes,
-    emojiSums: extra?.emojiSums||{}, cmtCounts: extra?.cmtCounts||{},
+    emojiSums: extra?.emojiSums||{}, cmtCounts: extra?.cmtCounts||{}, cmtAuthors: extra?.cmtAuthors||[],
   }), [snapshotSongs, range, currentMonth, monthThemes, extra]);
 
-  const songLink = song => (
-    <button style={rs.songLink} onClick={()=>onSongClick(song)}>
-      {song.title} <span style={{color:C.sub,fontWeight:500}}>{song.artist}</span>
-    </button>
-  );
-  const showTime = r.timedCount >= 3;
-  const timeNote = <div style={rs.note}>시간 기록이 있는 {r.timedCount}곡 기준</div>;
+  const year = currentMonth.slice(0,4);
+  const period = range==="month" ? `${parseInt(currentMonth.slice(5))}월` : range==="year" ? `${year}년` : "지금까지";
+  const headerTitle = range==="month" ? `${parseInt(currentMonth.slice(5))}월의 ${RECAP_NAME}` : range==="year" ? `${year} ${RECAP_NAME}` : `전체 ${RECAP_NAME}`;
+  const djTitle = range==="month" ? "이달의 DJ" : range==="year" ? "올해의 DJ" : "최고의 DJ";
+  const names = list => list.map(x=>x.label).join(", ");
+  const firsts = items => items.filter(x=>x.rank===1);
   const fmtTime = (h,m) => `${h}:${String(m).padStart(2,"0")}`;
-  const maxMonthly = Math.max(1, ...r.monthly.map(x=>x.count));
-  const maxSlot = Math.max(1, r.bestSlot);
+  const showTime = r.timedCount >= 3;
+  const timeNote = `시간 기록이 있는 ${r.timedCount}곡 기준`;
 
-  const cards = [];
-  if (r.artists.length) cards.push(
-    <RecapCard key="artist" icon="🎤" title="가장 많이 추가된 가수">
-      <RankList items={r.artists} unit="곡"/>
-    </RecapCard>);
-  if (r.djs.length) cards.push(
-    <RecapCard key="dj" icon="🎧" title="이달의 DJ" sub="가장 많이 추천한 사람">
-      <RankList items={r.djs} unit="곡"/>
-    </RecapCard>);
-  if (r.tasteMain.length || r.uniqueTags.length) cards.push(
-    <RecapCard key="taste" icon="🎨" title="사람별 취향">
-      {r.tasteMain.map((p,i)=>{
-        const open = openPerson===p.key;
-        return (
-          <div key={p.key} style={{...rs.personRow,...(i===0?{borderTop:"none",paddingTop:0}:{})}}>
-            <button style={rs.personHead} onClick={()=>setOpenPerson(open?null:p.key)}>
-              <span style={{fontWeight:800,fontSize:15,color:C.text}}>{p.label}</span>
-              <span style={{fontSize:12,color:C.sub}}>{p.count}곡</span>
-              <span style={{flex:1}}/>
-              <span style={{fontSize:10,color:C.border}}>{open?"▲":"▼"}</span>
-            </button>
-            {p.nicknames.length>0&&(
+  const songItem = (song, value) => (
+    <StorySong key={song.id} song={song} value={value} onClick={()=>onSongClick(song)}/>
+  );
+  const tagChips = tags => (
+    <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:8}}>
+      {tags.map(t=><span key={t} style={darkTagStyle(t,moods)}>{t}</span>)}
+    </div>
+  );
+
+  // 슬라이드 목록: { key, icon, eyebrow, title, big, sub, note, body }
+  const slides = [{ key:"intro" }];
+  if (r.total > 0) {
+    if (r.artists.length) slides.push({ key:"artist", icon:"🎤", eyebrow:"가장 많이 담긴 가수",
+      title:names(firsts(r.artists)), sub:`${firsts(r.artists)[0].count}곡이나 담겼어요`,
+      body:<StoryRank items={r.artists} unit="곡"/> });
+    if (r.djs.length) slides.push({ key:"dj", icon:"🎧", eyebrow:djTitle,
+      title:`${names(firsts(r.djs))} 님`, sub:`가장 많이 추천했어요 · ${firsts(r.djs)[0].count}곡`,
+      body:<StoryRank items={r.djs} unit="곡"/> });
+    if (r.firstSongs.length===1) {
+      const f = r.firstSongs[0];
+      slides.push({ key:"first", icon:"🚩", eyebrow:"이번 달 첫 곡",
+        title:`${[...new Set(f.songs.map(s=>(s.recommender||"").trim()))].join(", ")} 님이 열었어요`,
+        sub:f.tied ? "같은 날 올라와서 함께 첫 곡이에요" : "이번 달 플레이리스트의 문을 연 곡",
+        body:<div>{f.songs.map(s=>songItem(s, s.date))}</div> });
+    } else if (r.firstRank.length) slides.push({ key:"first", icon:"🚩", eyebrow:"매달 첫 곡을 연 사람",
+      title:`${names(firsts(r.firstRank))} 님`, sub:`${firsts(r.firstRank)[0].count}번이나 그 달의 첫 곡을 올렸어요`,
+      note:"같은 날 올라와 순서를 알 수 없는 곡은 함께 쳤어요",
+      body:(
+        <div>
+          <StoryRank items={r.firstRank} unit="번"/>
+          <div style={{marginTop:18,display:"flex",flexDirection:"column",gap:2}}>
+            {r.firstSongs.map(f=>f.songs.map((s,i)=>(
+              <button key={s.id} style={st.firstRow} onClick={()=>onSongClick(s)}>
+                <span style={{width:40,flexShrink:0,opacity:0.6,fontWeight:700}}>{i===0?getMonthShort(f.month):""}</span>
+                <span style={{flex:1,minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.title}</span>
+                <span style={{flexShrink:0,fontWeight:800,color:"var(--rc-fg)"}}>{(s.recommender||"").trim()}</span>
+              </button>
+            )))}
+          </div>
+        </div>
+      ) });
+    if (r.favArtists.length) slides.push({ key:"favArtist", icon:"💘", eyebrow:"누가 어떤 가수를 좋아할까",
+      title:"각자의 최애 가수", sub:"한 사람이 2곡 이상 추천한 가수 중 1위예요",
+      body:(
+        <div style={{borderTop:"1px solid rgba(255,255,255,0.25)"}}>
+          {r.favArtists.map(x=>(
+            <div key={x.person.key} style={{...st.listRow,display:"flex",alignItems:"center",gap:12}}>
+              <span style={{width:72,flexShrink:0,fontSize:14,fontWeight:700,opacity:0.85,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.person.label}</span>
+              <span style={{flex:1,minWidth:0,fontSize:18,fontWeight:900,color:"var(--rc-fg)",wordBreak:"keep-all",overflowWrap:"anywhere"}}>
+                {x.top.map(t=>t.label).join(", ")}
+              </span>
+              <span style={{fontSize:13,fontWeight:700,opacity:0.75,flexShrink:0}}>{x.top[0].count}곡</span>
+            </div>
+          ))}
+        </div>
+      ) });
+    if (r.sharedArtists.length) slides.push({ key:"sharedArtist", icon:"🤝", eyebrow:"같이 좋아하는 가수",
+      title:names(r.sharedArtists.slice(0,1)), sub:`${r.sharedArtists[0].people.length}명이 함께 추천했어요`,
+      body:(
+        <div style={{borderTop:"1px solid rgba(255,255,255,0.25)"}}>
+          {r.sharedArtists.slice(0,8).map(a=>(
+            <div key={a.key} style={st.listRow}>
+              <div style={{display:"flex",alignItems:"baseline",gap:10}}>
+                <span style={{flex:1,minWidth:0,fontSize:17,fontWeight:900,color:"var(--rc-fg)",wordBreak:"keep-all"}}>{a.label}</span>
+                <span style={{fontSize:13,fontWeight:700,opacity:0.75,flexShrink:0}}>{a.count}곡</span>
+              </div>
               <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:6}}>
-                {p.nicknames.map(n=><span key={n} style={rs.nickname}>{n}</span>)}
+                {a.people.map(n=><span key={n} style={st.personChip}>{n}</span>)}
               </div>
-            )}
-            <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:8}}>
-              {p.topTags.length===0
-                ? <span style={rs.note}>아직 태그가 없어요</span>
-                : p.topTags.map(t=>(
-                  <span key={t.key} style={tagStyle(t.label,moods)}>{t.label} <span style={{fontWeight:500,opacity:0.75}}>{t.count}</span></span>
-                ))}
-            </div>
-            {open&&p.dist.length>0&&(
-              <div style={{marginTop:10,display:"flex",flexDirection:"column",gap:5}}>
-                {p.dist.map(t=>(
-                  <BarRow key={t.key} label={t.label} count={t.count} max={p.dist[0].count}
-                    color={tagColor(t.label,moods)}/>
-                ))}
-              </div>
-            )}
-          </div>
-        );
-      })}
-      {r.tasteRest.length>0&&(
-        <div style={{...rs.note,marginTop:r.tasteMain.length?12:0}}>
-          {r.tasteRest.map(p=>p.label).join(", ")} 님은 곡이 더 쌓이면 보여요
-        </div>
-      )}
-      {r.pairs.length>0&&(
-        <div style={rs.subBlock}>
-          <div style={rs.subTitle}>💞 취향 짝꿍</div>
-          {r.pairs.map(x=>(
-            <div key={x.a.key+"|"+x.b.key} style={{fontSize:14,fontWeight:700,color:C.accent,marginTop:4}}>
-              {x.a.label} <span style={{color:C.sub,fontWeight:500}}>&</span> {x.b.label}
-              <span style={{fontSize:12,color:C.sub,fontWeight:500,marginLeft:8}}>닮은 정도 {Math.round(x.sim*100)}%</span>
             </div>
           ))}
         </div>
-      )}
-      {r.uniqueTags.length>0&&(
-        <div style={rs.subBlock}>
-          <div style={rs.subTitle}>✨ 나만의 태그</div>
+      ) });
+    if (r.tasteMain.length) slides.push({ key:"taste", icon:"🎨", eyebrow:"사람별 취향", title:"우리는 이런 노래를 모았어요",
+      note: r.tasteRest.length ? `${r.tasteRest.map(p=>p.label).join(", ")} 님은 곡이 더 쌓이면 보여요` : null,
+      body:(
+        <div style={{display:"flex",flexDirection:"column"}}>
+          {r.tasteMain.map(p=>{
+            const open = openPerson===p.key;
+            return (
+              <div key={p.key} style={st.listRow}>
+                <button style={st.personHead} onClick={()=>setOpenPerson(open?null:p.key)}>
+                  <span style={{fontWeight:900,fontSize:17}}>{p.label}</span>
+                  <span style={{fontSize:12,opacity:0.6}}>{p.count}곡</span>
+                  {p.nicknames.map(n=><span key={n} style={st.nickname}>{n}</span>)}
+                  <span style={{flex:1}}/>
+                  {p.dist.length>0&&<span style={{fontSize:10,opacity:0.5}}>{open?"▲":"▼"}</span>}
+                </button>
+                {p.topTags.length===0
+                  ? <div style={{...st.note,marginTop:6}}>아직 태그가 없어요</div>
+                  : !open && tagChips(p.topTags.map(t=>t.label))}
+                {open&&(
+                  <div style={{marginTop:10,display:"flex",flexDirection:"column",gap:6}}>
+                    {p.dist.map(t=>(
+                      <StoryBar key={t.key} label={t.label} count={t.count} max={p.dist[0].count}
+                        color={tagColor(t.label,moods)}/>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) });
+    if (r.pairs.length) slides.push({ key:"pair", icon:"💞", eyebrow:"취향 짝꿍",
+      title:r.pairs.map(x=>`${x.a.label} & ${x.b.label}`).join("\n"),
+      big:`${Math.round(r.pairs[0].sim*100)}%`, sub:"태그로 본 취향이 가장 닮았어요",
+      body: r.pairsAll.length>1 ? <SimList title="다른 친구들은?" pairs={r.pairsAll}/> : null });
+    if (r.uniqueTags.length) slides.push({ key:"unique", icon:"✨", eyebrow:"나만의 태그",
+      title:"이 태그는 딱 한 사람만 붙였어요",
+      body:(
+        <div>
           {r.uniqueTags.map(u=>(
-            <div key={u.person.key} style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:6,marginTop:6}}>
-              <span style={{fontSize:13,fontWeight:700,color:C.text,marginRight:2}}>{u.person.label}</span>
-              {u.tags.map(t=><span key={t} style={tagStyle(t,moods)}>{t}</span>)}
+            <div key={u.person.key} style={st.listRow}>
+              <div style={{fontWeight:900,fontSize:16}}>{u.person.label}</div>
+              {tagChips(u.tags)}
             </div>
           ))}
         </div>
-      )}
-    </RecapCard>);
-  if (r.mostTagged.length) cards.push(
-    <RecapCard key="tagged" icon="🏷️" title="태그를 가장 많이 얻은 곡">
-      {r.mostTagged.map(({song,value},i)=>(
-        <div key={song.id} style={{marginTop:i?12:0}}>
-          {songLink(song)}
-          <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:6,alignItems:"center"}}>
-            <span style={{fontSize:13,fontWeight:800,color:C.accent,marginRight:2}}>태그 {value}개</span>
-            {r.tagsOf(song).map(t=><span key={t} style={tagStyle(t,moods)}>{t}</span>)}
-          </div>
-        </div>
-      ))}
-    </RecapCard>);
-  if (r.popularTags.length) cards.push(
-    <RecapCard key="popular" icon="🔥" title="인기 태그">
-      <RankList items={r.popularTags} unit="곡"/>
-    </RecapCard>);
-  if (extra && r.mostReacted.length) cards.push(
-    <RecapCard key="react" icon="😍" title="반응을 가장 많이 받은 곡">
-      {r.mostReacted.map(({song,value})=>(
-        <SongValue key={song.id} link={songLink(song)} value={`반응 ${value}개`}/>
-      ))}
-    </RecapCard>);
-  if (extra && r.mostCommented.length) cards.push(
-    <RecapCard key="cmt" icon="💬" title="댓글이 가장 많이 달린 곡" sub="답글 포함">
-      {r.mostCommented.map(({song,value})=>(
-        <SongValue key={song.id} link={songLink(song)} value={`댓글 ${value}개`}/>
-      ))}
-    </RecapCard>);
-  if (r.dupes.length) cards.push(
-    <RecapCard key="dupe" icon="🙈" title="두 번 이상 추천된 곡">
-      {r.dupes.map((g,i)=>(
-        <div key={g.key} style={{marginTop:i?10:0}}>
-          {songLink(g.song)}
-          <div style={{fontSize:12,color:C.sub,marginTop:3}}>
-            {g.count}번 추천 <span style={{color:C.accent,fontWeight:700,marginLeft:4}}>{g.recommenders.join(", ")}</span>
-          </div>
-        </div>
-      ))}
-    </RecapCard>);
-  if (r.monthly.length) cards.push(
-    <RecapCard key="monthly" icon="📊" title="월별 추가 곡 수">
-      <div style={{display:"flex",flexDirection:"column",gap:5}}>
-        {r.monthly.map(x=>(
-          <BarRow key={x.month} label={getMonthShort(x.month)} count={x.count} max={maxMonthly}
-            top={x.count===maxMonthly} unit="곡"/>
-        ))}
-      </div>
-    </RecapCard>);
-  if (showTime) {
-    cards.push(
-      <RecapCard key="slot" icon="🌙" title="가장 많이 추가한 시간대" note={timeNote}>
-        <div style={{fontSize:16,fontWeight:900,color:C.accent,marginBottom:10}}>
-          {r.slotCounts.filter(x=>x.count===r.bestSlot).map(x=>x.label).join(", ")}
-        </div>
-        <div style={{display:"flex",flexDirection:"column",gap:5}}>
-          {r.slotCounts.map(x=>(
-            <BarRow key={x.key} label={x.label} count={x.count} max={maxSlot}
-              top={x.count===r.bestSlot} unit="곡"/>
+      ) });
+    if (r.mostTagged.length) slides.push({ key:"tagged", icon:"🏷️", eyebrow:"태그를 가장 많이 얻은 곡",
+      big:`${r.mostTagged[0].value}개`, sub:"이 곡엔 할 말이 많았나 봐요",
+      body:(
+        <div>
+          {r.mostTagged.map(({song})=>(
+            <div key={song.id} style={{marginBottom:12}}>
+              {songItem(song)}
+              {tagChips(r.tagsOf(song))}
+            </div>
           ))}
         </div>
-      </RecapCard>);
-    if (r.owls.length) cards.push(
-      <RecapCard key="owl" icon="🦉" title="올빼미" sub="밤과 새벽에 가장 많이 추가한 사람" note={timeNote}>
-        <WinnerList items={r.owls} unit="곡"/>
-      </RecapCard>);
-    if (r.earlyBirds.length) cards.push(
-      <RecapCard key="early" icon="🌅" title="아침형" sub="아침에 가장 많이 추가한 사람" note={timeNote}>
-        <WinnerList items={r.earlyBirds} unit="곡"/>
-      </RecapCard>);
-    if (r.latest.length) cards.push(
-      <RecapCard key="late" icon="🕒" title="가장 늦은 시각에 추가된 곡" sub="자정부터 새벽 5시 사이" note={timeNote}>
-        {r.latest.map(x=>(
-          <SongValue key={x.song.id} link={songLink(x.song)} value={`새벽 ${fmtTime(x.h,x.m)}`}/>
-        ))}
-      </RecapCard>);
+      ) });
+    if (r.popularTags.length) slides.push({ key:"popular", icon:"🔥", eyebrow:"인기 태그",
+      title:firsts(r.popularTags).map(t=>`#${t.label}`).join(" "), sub:"가장 많이 붙은 태그예요",
+      body:<StoryRank items={r.popularTags} unit="곡"/> });
+    if (extra && r.mostReacted.length) slides.push({ key:"react", icon:"😍", eyebrow:"반응을 가장 많이 받은 곡",
+      big:`${r.mostReacted[0].value}개`, sub:"모두의 마음을 움직인 곡",
+      body:<div>{r.mostReacted.map(({song})=>songItem(song))}</div> });
+    if (extra && r.mostCommented.length) slides.push({ key:"cmt", icon:"💬", eyebrow:"댓글이 가장 많이 달린 곡",
+      big:`${r.mostCommented[0].value}개`, sub:"답글까지 포함해서 세었어요",
+      body:<div>{r.mostCommented.map(({song})=>songItem(song))}</div> });
+    if (extra && r.talkers.length) slides.push({ key:"talker", icon:"🗣️", eyebrow:"댓글 수다쟁이",
+      title:`${names(firsts(r.talkers))} 님`, sub:`댓글과 답글을 ${firsts(r.talkers)[0].count}개 남겼어요`,
+      body:<StoryRank items={r.talkers} unit="개"/> });
+    if (r.dupes.length) slides.push({ key:"dupe", icon:"🙈", eyebrow:"두 번 이상 추천된 곡",
+      title:"마음이 통했어요", sub:`${r.dupes.length}곡이 여러 번 추천됐어요`,
+      body:(
+        <div>
+          {r.dupes.map(g=>songItem(g.song, `${g.count}번 · ${g.recommenders.join(", ")}`))}
+        </div>
+      ) });
+    if (r.monthly.length) {
+      const maxMonthly = Math.max(1, ...r.monthly.map(x=>x.count));
+      const busiest = r.monthly.filter(x=>x.count===maxMonthly);
+      slides.push({ key:"monthly", icon:"📊", eyebrow:"월별 추가 곡 수",
+        title:`${busiest.map(x=>range==="all"?getMonthLabel(x.month):`${parseInt(x.month.slice(5))}월`).join(", ")}이 가장 뜨거웠어요`,
+        sub:`${maxMonthly}곡이 모였어요`,
+        body:(
+          <div style={{display:"flex",flexDirection:"column",gap:6}}>
+            {r.monthly.map(x=>(
+              <StoryBar key={x.month} label={getMonthShort(x.month)} count={x.count} max={maxMonthly}
+                top={x.count===maxMonthly} unit="곡"/>
+            ))}
+          </div>
+        ) });
+    }
+    if (showTime) {
+      const maxSlot = Math.max(1, r.bestSlot);
+      slides.push({ key:"slot", icon:"🌙", eyebrow:"가장 많이 추가한 시간대",
+        title:`주로 ${r.slotCounts.filter(x=>x.count===r.bestSlot).map(x=>x.label).join(", ")}에 노래를 골랐어요`,
+        note:timeNote,
+        body:(
+          <div style={{display:"flex",flexDirection:"column",gap:6}}>
+            {r.slotCounts.map(x=>(
+              <StoryBar key={x.key} label={x.label} count={x.count} max={maxSlot} top={x.count===r.bestSlot} unit="곡"/>
+            ))}
+          </div>
+        ) });
+      if (r.clock.length) slides.push({ key:"clock", icon:"⏰", eyebrow:"우리들의 시계",
+        title:"누가 언제 노래를 올릴까", note:timeNote,
+        body:(
+          <div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:"4px 12px",marginBottom:6,fontSize:11.5,opacity:0.85}}>
+              {TIME_SLOTS.map(t=>(
+                <span key={t.key} style={{display:"flex",alignItems:"center",gap:5}}>
+                  <span style={{width:9,height:9,borderRadius:3,background:SLOT_COLOR[t.key]}}/>{t.label} {t.from}~{t.to}시
+                </span>
+              ))}
+            </div>
+            {r.clock.map(p=>(
+              <div key={p.key} style={st.listRow}>
+                <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                  <span style={{fontSize:16,fontWeight:900}}>{p.label}</span>
+                  {p.types.map(t=><span key={t} style={st.nickname}>{t}</span>)}
+                  <span style={{flex:1}}/>
+                  <span style={{fontSize:12,opacity:0.75}}>주로 {hourLabel(p.peakHour)}쯤</span>
+                </div>
+                <div style={{display:"flex",height:12,borderRadius:6,overflow:"hidden",marginTop:8,background:"rgba(255,255,255,0.12)"}}>
+                  {p.slots.filter(x=>x.count).map(x=>(
+                    <div key={x.key} style={{width:`${x.count/p.count*100}%`,background:SLOT_COLOR[x.key]}}/>
+                  ))}
+                </div>
+                <div style={{fontSize:11.5,opacity:0.65,marginTop:5}}>
+                  {p.slots.filter(x=>x.count).map(x=>`${x.label} ${x.count}`).join(" · ")}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) });
+      if (r.timePairs.length) slides.push({ key:"timePair", icon:"🌗", eyebrow:"비슷한 시간에 깨어 있는 사이",
+        title:r.timePairs.map(x=>`${x.a.label} & ${x.b.label}`).join("\n"),
+        big:`${Math.round(r.timePairs[0].sim*100)}%`, sub:"노래를 올리는 시간대가 가장 닮았어요", note:timeNote,
+        body: r.timePairsAll.length>1 ? <SimList title="다른 친구들은?" pairs={r.timePairsAll}/> : null });
+      if (r.owls.length) slides.push({ key:"owl", icon:"🦉", eyebrow:"올빼미",
+        title:`${names(r.owls)} 님`, sub:`밤과 새벽에 ${r.owls[0].count}곡 · 주로 ${hourLabel(r.owls[0].peakHour)}쯤`, note:timeNote,
+        body:<StoryRank items={r.owlRank} unit="곡" detail={x=>`${hourLabel(x.peakHour)}쯤`}/> });
+      if (r.earlyBirds.length) slides.push({ key:"early", icon:"🌅", eyebrow:"아침형",
+        title:`${names(r.earlyBirds)} 님`, sub:`아침에 ${r.earlyBirds[0].count}곡 · 주로 ${hourLabel(r.earlyBirds[0].peakHour)}쯤`, note:timeNote,
+        body:<StoryRank items={r.earlyRank} unit="곡" detail={x=>`${hourLabel(x.peakHour)}쯤`}/> });
+      if (r.latest.length) slides.push({ key:"late", icon:"🕒", eyebrow:"가장 늦은 시각에 추가된 곡",
+        big:`새벽 ${fmtTime(r.latest[0].h, r.latest[0].m)}`, sub:"이 시간까지 깨어 있었네요", note:timeNote,
+        body:<div>{r.latest.map(x=>songItem(x.song))}</div> });
+    }
+    // 리와인드 믹스: 기록을 바탕으로 새 테마를 만들어 플레이리스트로
+    const playable = s => s.youtubeId && s.youtubeId.length>5;
+    const byDate = (a,b) => (a.date||"").localeCompare(b.date||"");
+    const mixes = [];
+    const addMix = (key, icon, title, desc, list) => {
+      const songsOk = [...new Map(list.filter(playable).map(s=>[s.id,s])).values()];
+      if (songsOk.length >= 3) mixes.push({ key, icon, title, desc, songs:songsOk });
+    };
+    if (showTime) {
+      addMix("night", "🌙", "잠 못 드는 밤 믹스", "밤 9시부터 새벽 5시 사이에 올라온 곡",
+        r.timed.filter(x=>x.slot==="night"||x.slot==="dawn").map(x=>x.song).sort(byDate));
+      addMix("morning", "☀️", "상쾌한 아침 믹스", "아침 6시부터 10시 사이에 올라온 곡",
+        r.timed.filter(x=>x.slot==="morning").map(x=>x.song).sort(byDate));
+    }
+    r.popularTags.slice(0,3).forEach(t => addMix(`tag-${t.key}`, "🏷️", `#${t.label} 믹스`, `'${t.label}' 태그가 붙은 곡`,
+      r.songs.filter(s=>r.tagsOf(s).includes(t.label)).sort(byDate)));
+    if (r.pairs.length) {
+      const { a, b } = r.pairs[0];
+      const common = new Set([...a.tagMap.keys()].filter(t=>b.tagMap.has(t)));
+      addMix("pair", "💞", `${a.label} × ${b.label} 믹스`, "취향 짝꿍이 둘 다 좋아한 분위기의 곡",
+        [...a.items, ...b.items].filter(s=>r.tagsOf(s).some(t=>common.has(t))).sort(byDate));
+    }
+    if (r.sharedArtists.length) addMix("shared", "🤝", "모두의 가수 믹스", "두 명 이상이 추천한 가수의 곡",
+      r.sharedArtists.flatMap(a=>a.items).sort(byDate));
+    if (extra) {
+      const love = s => (extra.emojiSums[s.id]||0) + (extra.cmtCounts[s.id]||0);
+      addMix("loved", "😍", "사랑받은 곡 믹스", "반응과 댓글이 많이 달린 곡 순서대로",
+        r.songs.filter(s=>love(s)>0).sort((x,y)=>love(y)-love(x)).slice(0,20));
+    }
+    if (mixes.length) slides.push({ key:"mixes", icon:"🎛️", eyebrow:"리와인드 믹스",
+      title:"우리 기록으로 만든 새 플레이리스트", sub:"누르면 바로 이어서 들을 수 있어요",
+      body:(
+        <div>
+          {mixes.map(m=>(
+            <button key={m.key} style={st.song} onClick={()=>onPlayMix({ title:m.title, songs:m.songs })}>
+              <span style={st.mixIcon}>{m.icon}</span>
+              <span style={{flex:1,minWidth:0}}>
+                <span style={{display:"block",fontSize:16,fontWeight:900,color:"var(--rc-fg)",wordBreak:"keep-all",overflowWrap:"anywhere"}}>{m.title}</span>
+                <span style={{display:"block",fontSize:12,opacity:0.75,marginTop:3}}>{m.desc} · {m.songs.length}곡</span>
+              </span>
+              <span style={st.playCircle}>▶</span>
+            </button>
+          ))}
+        </div>
+      ) });
+    // 테마별 플레이리스트: 범위 안의 달마다 그 달 테마로 모인 곡을 한 번에 재생
+    const themeLists = [...new Set(snapshotSongs.map(s=>s.month).filter(Boolean))]
+      .filter(m => range==="month" ? m===currentMonth : range==="year" ? m.startsWith(year) : true)
+      .sort()
+      .map(m => {
+        const list = snapshotSongs.filter(s=>s.month===m);
+        return { month:m, theme:(monthThemes[m]||"").trim(), count:list.length,
+          playable:list.filter(s=>s.youtubeId&&s.youtubeId.length>5).length };
+      });
+    if (themeLists.length) slides.push({ key:"themes", icon:"💿", eyebrow:"테마별 플레이리스트",
+      title: themeLists.length===1 ? (themeLists[0].theme || getMonthLabel(themeLists[0].month)) : `${themeLists.length}개의 테마를 지나왔어요`,
+      sub:"누르면 그 테마의 곡을 이어서 들을 수 있어요",
+      body:(
+        <div>
+          {themeLists.map(t=>(
+            <button key={t.month} style={{...st.song,opacity:t.playable?1:0.45}} disabled={!t.playable}
+              onClick={()=>onPlayTheme(t.month)}>
+              <span style={{flex:1,minWidth:0}}>
+                <span style={{display:"block",fontSize:12,fontWeight:700,opacity:0.7}}>{getMonthLabel(t.month)}</span>
+                <span style={{display:"block",fontSize:17,fontWeight:900,color:"var(--rc-fg)",marginTop:2,wordBreak:"keep-all",overflowWrap:"anywhere"}}>
+                  {t.theme || "테마 없음"}
+                </span>
+                <span style={{display:"block",fontSize:12,opacity:0.75,marginTop:3}}>
+                  {t.count}곡{t.playable<t.count?` · 재생 가능 ${t.playable}곡`:""}
+                </span>
+              </span>
+              <span style={st.playCircle}>▶</span>
+            </button>
+          ))}
+        </div>
+      ) });
+    slides.push({ key:"outro" });
   }
 
-  return (
-    <div style={rs.screen}>
-      <div style={rs.sticky}>
-        <div style={rs.header}>
-          <button style={rs.backBtn} onClick={onBack}>← 홈</button>
-          <div style={rs.headerTitle}>{RECAP_ICON} {RECAP_NAME}</div>
-          <span style={{width:56}}/>
-        </div>
-        <div style={rs.tabs}>
+  const idx = Math.max(0, slides.findIndex(x=>x.key===curKey));
+  const slide = slides[idx];
+  const theme = STORY_THEMES[idx % STORY_THEMES.length];
+  const go = d => {
+    const n = idx + d;
+    if (n >= 0 && n < slides.length) setCurKey(slides[n].key);
+  };
+
+  useEffect(() => {
+    const onKey = e => {
+      if (e.key==="ArrowRight") go(1);
+      else if (e.key==="ArrowLeft") go(-1);
+      else if (e.key==="Escape") onBack();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // 화면 왼쪽 30%를 누르면 이전, 나머지는 다음. 버튼을 누를 땐 넘기지 않음
+  function onTap(e) {
+    if (e.target.closest("button")) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    go(e.clientX - rect.left < rect.width*0.3 ? -1 : 1);
+  }
+  function onTouchStart(e) { const t = e.touches[0]; touchRef.current = { x:t.clientX, y:t.clientY }; }
+  function onTouchEnd(e) {
+    const s0 = touchRef.current; touchRef.current = null;
+    if (!s0) return;
+    const t = e.changedTouches[0], dx = t.clientX - s0.x, dy = t.clientY - s0.y;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)*1.5) go(dx < 0 ? 1 : -1);
+  }
+
+  let content;
+  if (slide.key==="intro") {
+    content = (
+      <div style={st.center}>
+        <div style={{fontSize:56,lineHeight:1,marginBottom:18}}>{RECAP_ICON}</div>
+        <div style={{...st.eyebrow,color:theme.fg}}>{period} 우리가 모은 노래</div>
+        <div style={{...st.big,color:theme.fg,textShadow:`0 0 32px ${theme.fg}66`}}>{r.total}곡</div>
+        {r.total>0
+          ? <div style={st.sub}>{r.peopleCount}명이 {r.artistCount}팀의 가수를 데려왔어요</div>
+          : <div style={st.sub}>아직 보여줄 기록이 없어요</div>}
+        <div style={st.rangeTabs}>
           {RECAP_RANGES.map(([k,label])=>(
-            <button key={k} style={{...rs.tab,...(range===k?rs.tabActive:{})}}
+            <button key={k} style={{...st.rangeTab,...(range===k?{background:theme.fg,color:theme.bg,borderColor:theme.fg}:{})}}
               onClick={()=>{setRange(k);setOpenPerson(null);}}>{label}</button>
           ))}
         </div>
+        {r.total>0&&(
+          <button style={{...st.pillBtn,background:"#fff",color:"#111",marginTop:28}} onClick={()=>go(1)}>시작하기</button>
+        )}
+        {!extra&&<div style={{...st.note,marginTop:16}}>반응과 댓글을 불러오는 중…</div>}
       </div>
-      <div style={rs.body}>
-        <div style={{fontSize:12,color:C.sub,margin:"2px 2px 0"}}>
-          {range==="month"?getMonthLabel(currentMonth):range==="year"?`${currentMonth.slice(0,4)}년`:"지금까지"} 모은 노래 {r.total}곡
+    );
+  } else if (slide.key==="outro") {
+    content = (
+      <div style={st.center}>
+        <div style={{fontSize:56,lineHeight:1,marginBottom:18}}>🎶</div>
+        <div style={{...st.title,color:theme.fg}}>{period}도<br/>함께 들어줘서 고마워요</div>
+        <div style={st.sub}>{r.total}곡의 플레이리스트가 쌓였어요</div>
+        <div style={{display:"flex",gap:10,marginTop:32,justifyContent:"center",flexWrap:"wrap"}}>
+          <button style={{...st.pillBtn,background:"transparent",color:"#fff",border:"1.5px solid rgba(255,255,255,0.5)"}}
+            onClick={()=>setCurKey("intro")}>처음부터 다시</button>
+          <button style={{...st.pillBtn,background:"#fff",color:"#111"}} onClick={onBack}>홈으로</button>
         </div>
-        {cards.length===0 ? (
-          <div style={s.empty}><div style={{fontSize:40}}>{RECAP_ICON}</div><div style={{marginTop:10}}>아직 보여줄 기록이 없어요</div></div>
-        ) : cards}
-        {!extra&&<div style={{...rs.note,textAlign:"center"}}>반응과 댓글을 불러오는 중…</div>}
+      </div>
+    );
+  } else {
+    content = (
+      <div style={slide.body ? st.withBody : st.center}>
+        <div style={{textAlign:"center"}}>
+          {slide.icon&&<div style={{fontSize:44,lineHeight:1,marginBottom:14}}>{slide.icon}</div>}
+          <div style={{...st.eyebrow,color:theme.fg}}>{slide.eyebrow}</div>
+          {slide.title&&<div style={{...st.title,color:slide.big?"#fff":theme.fg}}>{slide.title}</div>}
+          {slide.big&&<div style={{...st.big,color:theme.fg,textShadow:`0 0 32px ${theme.fg}66`}}>{slide.big}</div>}
+          {slide.sub&&<div style={st.sub}>{slide.sub}</div>}
+        </div>
+        {slide.body&&<div style={{marginTop:26,"--rc-fg":theme.fg}}>{slide.body}</div>}
+        {slide.note&&<div style={{...st.note,textAlign:"center",marginTop:18}}>{slide.note}</div>}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{...st.screen,background:theme.bg}} onClick={onTap} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+      <style>{STORY_CSS}</style>
+      <div key={"bg-"+slide.key} style={st.bgLayer}>
+        <div style={{...st.blob,background:theme.blobs[0],top:"-18%",left:"-25%",animation:"rcDrift1 14s ease-in-out infinite"}}/>
+        <div style={{...st.blob,background:theme.blobs[1],top:"-10%",right:"-35%",width:"80vmax",animation:"rcDrift2 18s ease-in-out infinite"}}/>
+        <div style={{...st.blob,background:theme.blobs[2],bottom:"-30%",left:"-10%",width:"90vmax",animation:"rcDrift3 16s ease-in-out infinite"}}/>
+        <div style={st.dim}/>
+        <div style={st.grain}/>
+      </div>
+      <div style={st.frame}>
+        <div style={st.progress}>
+          {slides.map((x,i)=>(
+            <div key={x.key} style={st.seg}>
+              <div style={{...st.segFill,width:i<=idx?"100%":"0%"}}/>
+            </div>
+          ))}
+        </div>
+        <div style={st.topRow}>
+          <span style={{width:36}}/>
+          <div style={st.topTitle}>{headerTitle}</div>
+          <button style={st.closeBtn} onClick={onBack} aria-label="닫기">✕</button>
+        </div>
+        <div className="rc-scroll" style={st.body}>
+          <div key={slide.key+"|"+range} className="rc-in" style={st.inner}>{content}</div>
+        </div>
+        <div style={st.footer}>
+          {idx===0&&slides.length>1 ? "화면을 누르거나 옆으로 밀어서 넘겨요" : `${idx+1} / ${slides.length}`}
+        </div>
       </div>
     </div>
   );
 }
 
-function RecapCard({ icon, title, sub, note, children }) {
+function darkTagStyle(tag, allMoods) {
+  const c = tagColor(tag, allMoods);
+  return { borderRadius:12, padding:"4px 11px", fontSize:12, fontWeight:700, whiteSpace:"nowrap",
+    background:c+"55", color:"#fff", border:`1px solid ${c}` };
+}
+
+// 짝꿍 1위 아래에 나머지 조합의 닮은 정도
+function SimList({ title, pairs }) {
   return (
-    <div style={rs.card}>
-      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:14}}>
-        <span style={{fontSize:34,lineHeight:1}}>{icon}</span>
-        <div style={{minWidth:0}}>
-          <div style={{fontSize:16,fontWeight:900,color:C.text}}>{title}</div>
-          {sub&&<div style={{fontSize:12,color:C.sub,marginTop:2}}>{sub}</div>}
-        </div>
+    <div>
+      <div style={{fontSize:13,fontWeight:800,opacity:0.8,marginBottom:8,textAlign:"center"}}>{title}</div>
+      <div style={{display:"flex",flexDirection:"column",gap:8}}>
+        {pairs.map(x=>{
+          const pct = Math.round(x.sim*100);
+          return (
+            <div key={x.a.key+"|"+x.b.key} style={{display:"flex",alignItems:"center",gap:10}}>
+              <span style={{width:118,flexShrink:0,fontSize:13,fontWeight:700,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                {x.a.label} & {x.b.label}
+              </span>
+              <div style={{flex:1,height:10,background:"rgba(255,255,255,0.12)",borderRadius:5,overflow:"hidden"}}>
+                <div style={{width:`${pct}%`,height:"100%",background:"var(--rc-fg)",borderRadius:5,opacity:0.4+0.6*x.sim}}/>
+              </div>
+              <span style={{width:38,flexShrink:0,textAlign:"right",fontSize:13,fontWeight:800}}>{pct}%</span>
+            </div>
+          );
+        })}
       </div>
-      {children}
-      {note&&<div style={{marginTop:12}}>{note}</div>}
     </div>
   );
 }
 
-function RankList({ items, unit }) {
+function StoryRank({ items, unit, detail }) {
   return (
-    <div style={{display:"flex",flexDirection:"column",gap:8}}>
+    <div style={{borderTop:"1px solid rgba(255,255,255,0.25)"}}>
       {items.map(x=>{
         const top = x.rank===1;
         return (
-          <div key={x.key} style={{display:"flex",alignItems:"center",gap:10,minWidth:0}}>
-            <span style={{...rs.rankBadge,...(top?rs.rankBadgeTop:{})}}>{x.rank}</span>
-            <span style={{flex:1,minWidth:0,fontSize:top?16:14,fontWeight:top?800:600,color:top?C.accent:C.text,
+          <div key={x.key} style={{display:"flex",alignItems:"center",gap:14,padding:"13px 4px",borderBottom:"1px solid rgba(255,255,255,0.25)",minWidth:0}}>
+            <span style={{width:18,fontSize:15,fontWeight:600,opacity:0.8,flexShrink:0}}>{x.rank}</span>
+            <span style={{flex:1,minWidth:0,fontSize:top?22:18,fontWeight:900,color:top?"var(--rc-fg)":"#fff",
               overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.label}</span>
-            <span style={{fontSize:13,fontWeight:700,color:top?C.accent:C.sub,flexShrink:0}}>{x.count}{unit}</span>
+            {detail&&<span style={{fontSize:12,opacity:0.65,flexShrink:0}}>{detail(x)}</span>}
+            <span style={{fontSize:13,fontWeight:700,opacity:0.75,flexShrink:0}}>{x.count}{unit}</span>
           </div>
         );
       })}
@@ -1911,64 +2281,77 @@ function RankList({ items, unit }) {
   );
 }
 
-function WinnerList({ items, unit }) {
+function StorySong({ song, value, onClick }) {
+  const thumb = song.youtubeId && song.youtubeId.length>5 ? `https://img.youtube.com/vi/${song.youtubeId}/mqdefault.jpg` : null;
   return (
-    <div style={{display:"flex",flexDirection:"column",gap:6}}>
-      {items.map(x=>(
-        <div key={x.key} style={{display:"flex",alignItems:"baseline",gap:10}}>
-          <span style={{fontSize:18,fontWeight:900,color:C.accent}}>{x.label}</span>
-          <span style={{fontSize:13,color:C.sub,fontWeight:600}}>{x.count}{unit}</span>
-        </div>
-      ))}
-    </div>
+    <button style={st.song} onClick={onClick}>
+      <span style={st.songThumb}>
+        {thumb ? <img src={thumb} alt="" style={{width:"100%",height:"100%",objectFit:"cover"}}/> : "🎵"}
+      </span>
+      <span style={{flex:1,minWidth:0}}>
+        <span style={{display:"block",fontSize:16,fontWeight:900,color:"var(--rc-fg)",wordBreak:"keep-all",overflowWrap:"anywhere"}}>{song.title}</span>
+        <span style={{display:"block",fontSize:13,opacity:0.75,marginTop:2}}>{song.artist}</span>
+        {value&&<span style={{display:"block",fontSize:12,fontWeight:700,marginTop:4,opacity:0.9}}>{value}</span>}
+      </span>
+      <span style={{fontSize:16,opacity:0.5,flexShrink:0}}>›</span>
+    </button>
   );
 }
 
-function SongValue({ link, value }) {
+function StoryBar({ label, count, max, top, color, unit = "" }) {
+  const c = color || (top ? "var(--rc-fg)" : "rgba(255,255,255,0.45)");
   return (
-    <div style={{display:"flex",alignItems:"center",gap:10,marginTop:6}}>
-      <div style={{flex:1,minWidth:0}}>{link}</div>
-      <span style={{fontSize:13,fontWeight:800,color:C.accent,flexShrink:0}}>{value}</span>
-    </div>
-  );
-}
-
-function BarRow({ label, count, max, top, color, unit = "" }) {
-  const c = color || (top ? C.accent : C.border);
-  return (
-    <div style={{display:"flex",alignItems:"center",gap:8}}>
-      <span style={{width:52,flexShrink:0,fontSize:12,fontWeight:top?800:600,color:top?C.accent:C.sub,
+    <div style={{display:"flex",alignItems:"center",gap:10}}>
+      <span style={{width:56,flexShrink:0,fontSize:13,fontWeight:top?900:600,color:top?"var(--rc-fg)":"rgba(255,255,255,0.8)",
         overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{label}</span>
-      <div style={{flex:1,height:10,background:C.bg2,borderRadius:5,overflow:"hidden"}}>
-        <div style={{width:`${max?count/max*100:0}%`,height:"100%",background:c,borderRadius:5}}/>
+      <div style={{flex:1,height:12,background:"rgba(255,255,255,0.12)",borderRadius:6,overflow:"hidden"}}>
+        <div style={{width:`${max?count/max*100:0}%`,height:"100%",background:c,borderRadius:6}}/>
       </div>
-      <span style={{width:36,flexShrink:0,textAlign:"right",fontSize:12,fontWeight:700,color:top?C.accent:C.sub}}>{count}{unit}</span>
+      <span style={{width:40,flexShrink:0,textAlign:"right",fontSize:13,fontWeight:700,color:top?"var(--rc-fg)":"rgba(255,255,255,0.8)"}}>{count}{unit}</span>
     </div>
   );
 }
 
-const rs = {
-  screen:{ position:"fixed",inset:0,zIndex:150,background:C.bg,overflowY:"auto",WebkitOverflowScrolling:"touch",
-    fontFamily:"'Noto Sans KR','Apple SD Gothic Neo',sans-serif",color:C.text },
-  sticky:{ position:"sticky",top:0,zIndex:2,background:"rgba(240,244,232,0.96)",backdropFilter:"blur(14px)",borderBottom:`1px solid ${C.border}` },
-  header:{ maxWidth:700,margin:"0 auto",padding:"12px 16px 8px",display:"flex",alignItems:"center",justifyContent:"space-between",boxSizing:"border-box" },
-  backBtn:{ width:56,background:"none",border:"none",color:C.accent,fontWeight:800,fontSize:14,cursor:"pointer",padding:0,textAlign:"left" },
-  headerTitle:{ fontSize:17,fontWeight:900,color:C.text },
-  tabs:{ maxWidth:700,margin:"0 auto",padding:"0 16px 10px",display:"flex",gap:6,boxSizing:"border-box" },
-  tab:{ flex:1,background:C.white,border:`1px solid ${C.border}`,borderRadius:10,padding:"8px 0",color:C.accent,fontWeight:700,fontSize:13,cursor:"pointer" },
-  tabActive:{ background:C.accent,border:`1px solid ${C.accent}`,color:"#fff" },
-  body:{ maxWidth:700,margin:"0 auto",padding:"14px 16px 60px",display:"flex",flexDirection:"column",gap:12,boxSizing:"border-box" },
-  card:{ background:C.white,border:`1px solid ${C.border}`,borderRadius:16,padding:16,textAlign:"left",boxShadow:"0 1px 4px rgba(0,0,0,0.04)" },
-  note:{ fontSize:11.5,color:C.sub },
-  rankBadge:{ width:22,height:22,borderRadius:"50%",background:C.bg2,color:C.sub,fontSize:12,fontWeight:800,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0 },
-  rankBadgeTop:{ background:C.accent,color:"#fff" },
-  songLink:{ background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left",fontSize:14,fontWeight:800,color:C.text,
-    textDecoration:"underline",textDecorationColor:C.border,textUnderlineOffset:3,wordBreak:"keep-all",overflowWrap:"anywhere" },
-  personRow:{ borderTop:`1px solid ${C.border}`,paddingTop:12,marginTop:12 },
-  personHead:{ width:"100%",display:"flex",alignItems:"baseline",gap:8,background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left" },
-  nickname:{ background:C.accentBg,color:C.accent,borderRadius:12,padding:"3px 10px",fontSize:12,fontWeight:800 },
-  subBlock:{ marginTop:14,paddingTop:12,borderTop:`1px dashed ${C.border}` },
-  subTitle:{ fontSize:13,fontWeight:800,color:C.text },
+const st = {
+  screen:{ position:"fixed",inset:0,zIndex:150,overflow:"hidden",color:"#fff",transition:"background .5s",userSelect:"none",
+    WebkitTapHighlightColor:"transparent",fontFamily:"'Noto Sans KR','Apple SD Gothic Neo',sans-serif",colorScheme:"dark" },
+  bgLayer:{ position:"absolute",inset:0,overflow:"hidden",pointerEvents:"none",animation:"rcIn .6s ease both" },
+  blob:{ position:"absolute",width:"70vmax",height:"55vmax",borderRadius:"50%",filter:"blur(70px)",opacity:0.55 },
+  dim:{ position:"absolute",top:"28%",bottom:"22%",left:0,right:0,background:"radial-gradient(ellipse at center, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0) 70%)" },
+  grain:{ position:"absolute",inset:0,backgroundImage:GRAIN,opacity:0.16,mixBlendMode:"overlay" },
+  frame:{ position:"relative",height:"100%",maxWidth:480,margin:"0 auto",display:"flex",flexDirection:"column",
+    padding:"max(10px, env(safe-area-inset-top)) 0 max(12px, env(safe-area-inset-bottom))",boxSizing:"border-box" },
+  progress:{ display:"flex",gap:3,padding:"0 12px" },
+  seg:{ flex:1,height:3,borderRadius:2,background:"rgba(255,255,255,0.28)",overflow:"hidden" },
+  segFill:{ height:"100%",background:"#fff",transition:"width .3s" },
+  topRow:{ display:"flex",alignItems:"center",justifyContent:"space-between",padding:"10px 12px 0" },
+  topTitle:{ fontSize:15,fontWeight:900,letterSpacing:0.5 },
+  closeBtn:{ width:36,height:36,borderRadius:"50%",border:"none",background:"rgba(255,255,255,0.14)",color:"#fff",fontSize:16,cursor:"pointer",backdropFilter:"blur(8px)" },
+  body:{ flex:1,minHeight:0,overflowY:"auto",display:"flex",flexDirection:"column",scrollbarWidth:"none",WebkitOverflowScrolling:"touch" },
+  inner:{ margin:"auto 0",padding:"24px 24px",boxSizing:"border-box",width:"100%" },
+  center:{ textAlign:"center" },
+  withBody:{ textAlign:"left" },
+  eyebrow:{ fontSize:15,fontWeight:800,letterSpacing:0.3 },
+  title:{ fontSize:28,fontWeight:900,lineHeight:1.3,marginTop:10,wordBreak:"keep-all",whiteSpace:"pre-line" },
+  big:{ fontSize:"clamp(56px, 20vw, 96px)",fontWeight:900,lineHeight:1.05,letterSpacing:-2,marginTop:8 },
+  sub:{ fontSize:15,fontWeight:600,opacity:0.85,marginTop:12,lineHeight:1.5,wordBreak:"keep-all" },
+  note:{ fontSize:12,opacity:0.6 },
+  rangeTabs:{ display:"flex",gap:8,justifyContent:"center",marginTop:30 },
+  rangeTab:{ background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.35)",borderRadius:20,padding:"8px 16px",color:"#fff",fontWeight:800,fontSize:13,cursor:"pointer" },
+  pillBtn:{ border:"none",borderRadius:28,padding:"14px 30px",fontWeight:900,fontSize:15,cursor:"pointer" },
+  footer:{ textAlign:"center",fontSize:12,opacity:0.55,padding:"6px 0 2px",fontWeight:600 },
+  listRow:{ padding:"14px 2px",borderBottom:"1px solid rgba(255,255,255,0.2)" },
+  personHead:{ width:"100%",display:"flex",alignItems:"center",flexWrap:"wrap",gap:8,background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left",color:"#fff" },
+  nickname:{ background:"var(--rc-fg)",color:"#111",borderRadius:12,padding:"2px 9px",fontSize:11.5,fontWeight:900 },
+  song:{ width:"100%",display:"flex",alignItems:"center",gap:12,background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.14)",
+    borderRadius:14,padding:10,marginBottom:8,cursor:"pointer",textAlign:"left",color:"#fff",backdropFilter:"blur(6px)" },
+  firstRow:{ display:"flex",alignItems:"center",gap:10,width:"100%",background:"none",border:"none",padding:"5px 2px",
+    color:"#fff",fontSize:13,textAlign:"left",cursor:"pointer" },
+  personChip:{ background:"rgba(255,255,255,0.14)",border:"1px solid rgba(255,255,255,0.3)",borderRadius:12,padding:"2px 10px",fontSize:12,fontWeight:700 },
+  mixIcon:{ width:52,height:52,borderRadius:10,flexShrink:0,background:"rgba(255,255,255,0.12)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24 },
+  playCircle:{ width:40,height:40,borderRadius:"50%",background:"var(--rc-fg)",color:"#111",fontSize:14,flexShrink:0,
+    display:"flex",alignItems:"center",justifyContent:"center",paddingLeft:2,boxSizing:"border-box" },
+  songThumb:{ width:64,height:64,borderRadius:8,overflow:"hidden",flexShrink:0,background:"rgba(255,255,255,0.12)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:22 },
 };
 
 const s = {
@@ -2030,8 +2413,11 @@ const s = {
   detailFooter:{ display:"flex",justifyContent:"space-between",fontSize:12,color:C.sub,paddingTop:10,borderTop:`1px solid ${C.border}` },
   archive:{ marginTop:36,paddingTop:18,borderTop:`1px solid ${C.border}` },
   groupLabel:{ fontSize:12,fontWeight:800,color:C.sub,letterSpacing:1,marginBottom:12 },
-  recapCard:{ width:"100%",display:"flex",alignItems:"center",gap:14,background:C.accentBg,border:`1px solid ${C.border}`,borderRadius:16,
-    padding:"18px 18px",cursor:"pointer",textAlign:"left",marginBottom:20,boxSizing:"border-box" },
+  recapCard:{ position:"relative",overflow:"hidden",display:"block",width:"100%",background:"#15121c",border:"none",borderRadius:20,
+    padding:"20px 20px 18px",cursor:"pointer",textAlign:"left",marginBottom:20,boxSizing:"border-box",boxShadow:"0 6px 20px rgba(21,18,28,0.25)" },
+  recapBlob:{ position:"absolute",width:220,height:160,borderRadius:"50%",filter:"blur(40px)",opacity:0.6,pointerEvents:"none" },
+  recapGrain:{ position:"absolute",inset:0,backgroundImage:GRAIN,opacity:0.18,mixBlendMode:"overlay",pointerEvents:"none" },
+  recapOpen:{ background:"#fff",color:"#15121c",borderRadius:20,padding:"8px 16px",fontSize:13,fontWeight:900,flexShrink:0 },
   sectionTitle:{ fontSize:16,fontWeight:800,marginBottom:14,color:C.text },
   archiveDropBtn:{ background:C.bg2,border:`1px solid ${C.border}`,borderRadius:20,padding:"6px 14px",cursor:"pointer",fontSize:13,fontWeight:700,color:C.accent,display:"flex",alignItems:"center",gap:6,whiteSpace:"nowrap" },
   archiveDropList:{ marginTop:10,border:`1px solid ${C.border}`,borderRadius:14,background:C.white,maxHeight:260,overflowY:"auto" },
